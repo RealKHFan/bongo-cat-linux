@@ -46,6 +46,18 @@ if [ -f "$DEST/config.env" ]; then
         printf '\n# Settings format version; install.sh uses it to update old settings once.\nCONFIG_VERSION=3\n' \
             >> "$DEST/config.env"
     fi
+    if ! grep -q '^CONTROLLER=' "$DEST/config.env"; then
+        cat >> "$DEST/config.env" <<'CFG'
+
+# Controllers: buttons, d-pad and triggers tap the paws, also while a game
+# uses Steam Input (Bongo Cat's own controller support misses those).
+#   auto = on, unless Bongo Cat's own Controller Support is switched on (default)
+#   on   = always count the controller here
+#   off  = never
+CONTROLLER=auto
+CFG
+        ok "added CONTROLLER=auto (controllers now count, even with Steam Input)"
+    fi
     if ! grep -q '^TRANSPARENCY_FIX=' "$DEST/config.env"; then
         cat >> "$DEST/config.env" <<'CFG'
 

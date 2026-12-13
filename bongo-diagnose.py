@@ -181,7 +181,7 @@ def screens():
 
 
 def input_devices():
-    head("KEYBOARDS / MICE THE SYSTEM SEES")
+    head("KEYBOARDS / MICE / CONTROLLERS THE SYSTEM SEES")
     try:
         blocks = read("/proc/bus/input/devices").split("\n\n")
     except OSError:
@@ -190,8 +190,22 @@ def input_devices():
     for b in blocks:
         name = re.search(r'N: Name="([^"]*)"', b)
         handlers = re.search(r"H: Handlers=(.*)", b)
-        if name and handlers and ("kbd" in handlers.group(1) or "mouse" in handlers.group(1)):
-            say("  %-45s %s" % (name.group(1)[:45], handlers.group(1).strip()))
+        ids = re.search(r"Vendor=(\w+) Product=(\w+)", b)
+        sysfs = re.search(r"S: Sysfs=(\S*)", b)
+        if not (name and handlers):
+            continue
+        h = handlers.group(1)
+        if not ("kbd" in h or "mouse" in h or re.search(r"\bjs\d", h)):
+            continue
+        virtual = bool(sysfs and sysfs.group(1).startswith("/devices/virtual/input/"))
+        tags = []
+        if ids:
+            tags.append("%s:%s" % ids.groups())
+        if virtual:
+            tags.append("virtual")
+        if virtual and ids and ids.groups() == ("28de", "11ff"):
+            tags.append("Steam Input's copy of a controller, skipped")
+        say("  %-45s %-26s %s" % (name.group(1)[:45], h.strip(), ", ".join(tags)))
 
 
 def steam_roots():

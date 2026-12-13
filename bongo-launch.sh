@@ -5,7 +5,8 @@
 #     /home/YOURNAME/.local/share/bongo-bridge/bongo-launch.sh %command%
 #
 # It fixes Bongo Cat's saved Transparency Fix setting, starts helpers, then the game:
-#   - the key bridge, so Bongo Cat reacts while you type in other apps
+#   - the key bridge, so Bongo Cat reacts while you type in other apps or
+#     play with a controller
 #   - the click fix, so the cat can be clicked on Wayland
 # (plus GE-Proton's transparency switch, only if you enable it in config.env).
 # Settings live in config.env next to this file.
@@ -32,6 +33,13 @@ esac
 case "$TRANSPARENCY_FIX" in
     on|keep|off) ;;
     *) TRANSPARENCY_FIX=on ;;
+esac
+# CONTROLLER: auto (default) / on / off. auto = on, unless Bongo Cat's own
+# Controller Support is switched on (then it already counts the controller).
+: "${CONTROLLER:=auto}"
+case "$CONTROLLER" in
+    auto|on|off) ;;
+    *) CONTROLLER=auto ;;
 esac
 : "${BRIDGE_PORT:=47811}"
 
@@ -92,7 +100,18 @@ fi
 
 if [ "$KEY_BRIDGE" = "1" ]; then
     if command -v python3 >/dev/null 2>&1; then
-        reader_args=(--port "$BRIDGE_PORT" --parent-pid "$$" --mouse-mode "$MOUSE_CLICKS")
+        controller="$CONTROLLER"
+        if [ "$controller" = "auto" ]; then
+            controller=on
+            if [ -f "$BRIDGE_DIR/prelaunch.py" ] && \
+               [ "$(helper "$BRIDGE_DIR/prelaunch.py" --query-controller 2>/dev/null)" = "on" ]; then
+                controller=off
+                reader_args_note="Bongo Cat's own Controller Support is on, so the bridge leaves controllers to it. Switch it off in Bongo Cat for controllers to count while other games use Steam Input."
+            fi
+        fi
+        reader_args=(--port "$BRIDGE_PORT" --parent-pid "$$" --mouse-mode "$MOUSE_CLICKS"
+                     --controller "$controller")
+        [ -n "${reader_args_note:-}" ] && reader_args+=(--note "$reader_args_note")
         helper "$BRIDGE_DIR/keyreader.py" "${reader_args[@]}" >"$BRIDGE_DIR/keyreader.log" 2>&1 &
         READER_PID=$!
     else
