@@ -47,6 +47,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -69,6 +70,9 @@
 #define PROBE_MS           250   /* input probe (diagnostics only), see below */
 #define MAX_PROBE_CLICKS     8   /* clicks remembered between two probe ticks */
 #define MAX_PROBE_LOGS      30   /* "click at" lines per minute */
+#define GAME_EXE           L"BongoCat.exe"
+#define GAME_CHECK_MS     1000   /* how often to look at Bongo Cat's process */
+#define GAME_GONE_MS      5000   /* quit this long after Bongo Cat is gone (a restart is faster) */
 
 static volatile LONG g_last_real_key = 0;    /* GetTickCount() of last real key Wine saw */
 static volatile LONG g_last_real_click = 0;  /* ... and last real mouse click */
@@ -554,6 +558,77 @@ static void probe_tick(DWORD now, BOOL every_2s)
     }
 }
 
+/* ---- Quit together with Bongo Cat -----------------------------------------
+ * Proton's steam.exe only reports the game as ended once every program in
+ * the prefix has ended - this one included. So once Bongo Cat's process has
+ * come and gone, keybridge quits too; otherwise Steam keeps showing Bongo Cat
+ * as running after Shut down. If Bongo Cat's process is never found (say the
+ * exe got renamed), keybridge simply keeps running, as before.
+ */
+static HANDLE g_game;            /* Bongo Cat's process, while it runs */
+static BOOL g_game_seen;
+static DWORD g_game_gone_since;  /* GetTickCount() when it went, 0 = not gone */
+
+/* a handle to the process if it is still running, else NULL */
+static HANDLE open_running(DWORD pid)
+{
+    HANDLE h;
+    if (!pid || pid == g_self_pid) return NULL;
+    h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (h && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {   /* already ended, only still listed */
+        CloseHandle(h);
+        h = NULL;
+    }
+    return h;
+}
+
+static HANDLE find_game(void)
+{
+    HANDLE snap, h = NULL;
+    PROCESSENTRY32W pe;
+    DWORD pid = 0;
+
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, GAME_EXE) == 0 && (h = open_running(pe.th32ProcessID)))
+                    break;
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    /* fallback: whoever owns the colour-keyed cat window */
+    if (!h && g_cat_count > 0 && GetWindowThreadProcessId(g_cats[0], &pid))
+        h = open_running(pid);
+    return h;
+}
+
+static void follow_game(DWORD now)
+{
+    if (g_game && WaitForSingleObject(g_game, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_game);
+        g_game = NULL;
+        g_game_gone_since = now ? now : 1;
+    }
+    if (g_game) return;
+
+    g_game = find_game();
+    if (g_game) {
+        if (!g_game_seen)
+            logmsg("found Bongo Cat's process - keybridge will quit when it does");
+        g_game_seen = TRUE;
+        g_game_gone_since = 0;
+    } else if (g_game_seen && g_game_gone_since && now - g_game_gone_since >= GAME_GONE_MS) {
+        logmsg("Bongo Cat has quit - stopping keybridge too, so Steam sees the game end");
+        EnterCriticalSection(&g_lock);
+        release_all();
+        LeaveCriticalSection(&g_lock);
+        ExitProcess(0);
+    }
+}
+
 /* ---- Worker: runs the tap slots and the click fix in one thread ---- */
 
 static DWORD WINAPI worker_thread(LPVOID unused)
@@ -565,6 +640,7 @@ static DWORD WINAPI worker_thread(LPVOID unused)
     DWORD last_geometry = 0;
     DWORD last_scan = 0;
     DWORD last_probe = 0, last_probe_2s = 0;
+    DWORD last_game_check = 0;
     (void)unused;
 
     log_screens();
@@ -645,6 +721,10 @@ static DWORD WINAPI worker_thread(LPVOID unused)
             last_probe = now;
             if (every_2s) last_probe_2s = now;
             probe_tick(now, every_2s);
+        }
+        if (now - last_game_check >= GAME_CHECK_MS) {
+            last_game_check = now;
+            follow_game(now);
         }
 
         Sleep(TICK_MS);

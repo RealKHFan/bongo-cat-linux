@@ -203,6 +203,7 @@ python3 ~/.local/share/bongo-bridge/bongo-diagnose.py
 |---|---|
 | Game closes right away | The launch options path is wrong. Paste it again from `LAUNCH-OPTIONS.txt`; it must start with `/`. |
 | "Already running" on the first launch | Press **Stop** and launch again. |
+| Steam still shows Bongo Cat as running after you used its Shut down | Update the bridge (re-run `bash install.sh` from a fresh download). `keybridge.log` should end with *Bongo Cat has quit - stopping keybridge too*. |
 | Black box, invisible cat or unclickable cat since the November 2026 update | Update this bridge (re-run `bash install.sh`). The update made Bongo Cat switch its Transparency Fix off after every Steam Stop; the launcher now switches it back on. |
 | Black background | Close and relaunch Bongo Cat. If it's still black, check `prelaunch.log`, then Alt+Tab to Bongo Cat and press **F3** once. |
 | Cat can't be clicked | The Transparency Fix must be on, so press **F3**. `keybridge.log` should then say *click fix: made window ... clickable*. |
@@ -252,6 +253,8 @@ With the Transparency Fix on, the see-through area is already a real hole in the
 
 `CLICK_MODE=hover` instead runs `mousecatcher.py`. It places an invisible window on the cat's outline so Bongo Cat can notice the mouse itself, which keeps Gaming Mode working.
 
+**Quitting.** Proton only tells Steam the game has ended once every program in Bongo Cat's Wine has ended, and `keybridge.exe` is one of them. So `keybridge.exe` watches Bongo Cat's process and quits about 5 seconds after Bongo Cat does, and Bongo Cat's own Shut down ends the session in Steam too. A restart of Bongo Cat within those 5 seconds is followed instead. If it can't find Bongo Cat's process at all, it keeps running, as before.
+
 ### Why the launcher edits Bongo Cat's settings
 
 Since its November 2026 update, Bongo Cat checks at startup whether it was closed properly last time, and if not, it switches its Transparency Fix off. Its own log says so on every start:
@@ -260,7 +263,7 @@ Since its November 2026 update, Bongo Cat checks at startup whether it was close
 TransparentWindow | Previous session did not quit cleanly. Resetting the transparency fix to its default.
 ```
 
-On Linux you close the game with Steam's **Stop** button, which always counts as an unclean quit, so every start came up with a black box, an invisible cat, or a cat that can't be clicked.
+Until the December 2026 bridge update, Bongo Cat's own Shut down left Steam showing it as running, so on Linux you closed it with Steam's **Stop** button. That always counts as an unclean quit, so every start came up with a black box, an invisible cat, or a cat that can't be clicked. Shut down works properly now, but Stop still happens, so the launcher keeps guarding against it.
 
 Before each start, `prelaunch.py` changes exactly two values in Bongo Cat's saved settings (the registry file `user.reg` in its Proton prefix): it marks the last session as closed properly and switches the Transparency Fix back on. It waits until Wine has fully shut down, so the change can't be overwritten, and keeps a one-time backup at `user.reg.before-bongo-bridge`. Set `TRANSPARENCY_FIX=off` in `config.env` to switch this off.
 
