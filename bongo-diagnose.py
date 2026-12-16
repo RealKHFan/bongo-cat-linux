@@ -395,6 +395,27 @@ def registry():
         say("  no Bongo Cat registry keys found (company folder: %r)" % company)
 
 
+def controller_driver():
+    head("CONTROLLERS HIDDEN FROM BONGO CAT? (Wine's controller driver, system.reg)")
+    pfx = GAME.get("pfx")
+    reg = os.path.join(pfx or "", "system.reg")
+    if not pfx or not os.path.exists(reg):
+        say("  no system.reg")
+        return
+    for sec in re.split(r"\n(?=\[)", read(reg)):
+        header = sec.split("\n", 1)[0]
+        if header.lower().startswith("[system\\\\currentcontrolset\\\\services\\\\winebus]"):
+            say("  " + header)
+            for line in sec.splitlines()[1:]:
+                if line.strip():
+                    say("    " + line[:160])
+            hidden = '"BongoBridgeHidesControllers"=dword:00000001' in sec
+            say("  -> %s" % ("hidden by the bridge (HIDE_CONTROLLERS=auto)" if hidden
+                             else "visible to Bongo Cat"))
+            return
+    say("  winebus section not found")
+
+
 def proton_log():
     head("PROTON LOG (only exists if launched with PROTON_LOG=1)")
     p = os.path.join(HOME, "steam-%s.log" % APPID)
@@ -422,7 +443,7 @@ def processes():
 
 def main():
     say("Bongo Cat on Linux - diagnostics, %s" % time.strftime("%Y-%m-%d %H:%M"))
-    for fn in (system, kde, screens, input_devices, steam, bridge, game, registry, proton_log, processes):
+    for fn in (system, kde, screens, input_devices, steam, bridge, game, registry, controller_driver, proton_log, processes):
         section(fn)
     desktop = os.path.join(HOME, "Desktop")
     target = os.path.join(desktop if os.path.isdir(desktop) else HOME, "bongo-diagnostics.txt")

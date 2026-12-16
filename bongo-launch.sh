@@ -41,6 +41,14 @@ case "$CONTROLLER" in
     auto|on|off) ;;
     *) CONTROLLER=auto ;;
 esac
+# HIDE_CONTROLLERS: auto (default) / off. auto hides controllers from Bongo Cat
+# itself (it froze when a game's controller disappeared), unless Bongo Cat's own
+# Controller Support is on. The bridge still counts controllers. See prelaunch.py.
+: "${HIDE_CONTROLLERS:=auto}"
+case "$HIDE_CONTROLLERS" in
+    auto|off) ;;
+    *) HIDE_CONTROLLERS=auto ;;
+esac
 : "${BRIDGE_PORT:=47811}"
 
 notify() {
@@ -130,9 +138,10 @@ fi
 # Steam's Stop button counts as a crash, and since the November 2026 update the
 # game answers that by switching its Transparency Fix off on the next start.
 # prelaunch.py edits the saved settings back before the game reads them.
-if [ "$TRANSPARENCY_FIX" != "off" ] && [ -f "$BRIDGE_DIR/prelaunch.py" ]; then
-    BONGO_TRANSPARENCY_FIX="$TRANSPARENCY_FIX" helper "$BRIDGE_DIR/prelaunch.py" \
-        >"$BRIDGE_DIR/prelaunch.log" 2>&1
+# It also hides controllers from Bongo Cat (or undoes that with HIDE_CONTROLLERS=off).
+if [ -f "$BRIDGE_DIR/prelaunch.py" ]; then
+    BONGO_TRANSPARENCY_FIX="$TRANSPARENCY_FIX" BONGO_HIDE_CONTROLLERS="$HIDE_CONTROLLERS" \
+        helper "$BRIDGE_DIR/prelaunch.py" >"$BRIDGE_DIR/prelaunch.log" 2>&1
 fi
 
 # --- 5. Run the game -----------------------------------------------------------
