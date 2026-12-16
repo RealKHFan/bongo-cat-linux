@@ -107,6 +107,9 @@ class XEvent(ctypes.Union):
 InputOutput, InputOnly, TrueColor, AllocNone = 1, 2, 4, 0
 CWBackPixel, CWBorderPixel, CWOverrideRedirect, CWEventMask, CWColormap = 1 << 1, 1 << 3, 1 << 9, 1 << 11, 1 << 13
 EnterWindowMask, PointerMotionMask, ButtonPressMask = 1 << 4, 1 << 6, 1 << 2
+ButtonReleaseMask, GrabModeAsync, CurrentTime = 1 << 3, 1, 0
+GRAB_RESULTS = {0: "free", 1: "TAKEN by another X11 program", 2: "unknown (invalid time)",
+                3: "unknown (not viewable)", 4: "FROZEN by another X11 program"}
 MotionNotify, EnterNotify, ButtonPress = 6, 7, 4
 IsViewable = 2
 ShapeBounding, ShapeInput, ShapeSet, Unsorted = 0, 2, 0, 0
@@ -165,6 +168,12 @@ def _setup_prototypes():
     x.XNextEvent.argtypes = [Display_p, ctypes.POINTER(XEvent)]
     x.XConnectionNumber.argtypes = [Display_p]
     x.XCloseDisplay.argtypes = [Display_p]
+    x.XGrabPointer.argtypes = [Display_p, Window, ctypes.c_int, ctypes.c_uint, ctypes.c_int,
+                               ctypes.c_int, Window, ctypes.c_ulong, ctypes.c_ulong]
+    x.XUngrabPointer.argtypes = [Display_p, ctypes.c_ulong]
+    x.XGrabKeyboard.argtypes = [Display_p, Window, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_ulong]
+    x.XUngrabKeyboard.argtypes = [Display_p, ctypes.c_ulong]
     x.XSetErrorHandler.argtypes = [ErrorHandler]
     x.XSetErrorHandler.restype = ctypes.c_void_p
     e.XShapeQueryExtension.argtypes = [Display_p, ctypes.POINTER(ctypes.c_int),
@@ -250,6 +259,35 @@ class X:
                                           ctypes.byref(ox), ctypes.byref(oy), ctypes.byref(dummy)):
             return None
         return ox.value, oy.value
+
+    def grab_test(self):
+        """Who owns X11's mouse and keyboard? Takes each for an instant and lets go.
+        X11 lets one program claim all input (a "grab"); while another program
+        holds one, every other X11 window - Bongo Cat included - gets nothing.
+        Returns {"mouse": code, "keyboard": code}, codes as in GRAB_RESULTS."""
+        m = xlib.XGrabPointer(self.dpy, self.root, 0, ButtonPressMask | ButtonReleaseMask,
+                              GrabModeAsync, GrabModeAsync, 0, 0, CurrentTime)
+        if m == 0:
+            xlib.XUngrabPointer(self.dpy, CurrentTime)
+        k = xlib.XGrabKeyboard(self.dpy, self.root, 0, GrabModeAsync, GrabModeAsync, CurrentTime)
+        if k == 0:
+            xlib.XUngrabKeyboard(self.dpy, CurrentTime)
+        xlib.XSync(self.dpy, 0)
+        return {"mouse": m, "keyboard": k}
+
+    def window_pid(self, win):
+        """_NET_WM_PID of a window, or 0."""
+        typ, fmt = Atom(), ctypes.c_int()
+        n, after, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        atom = xlib.XInternAtom(self.dpy, b"_NET_WM_PID", 0)
+        pid = 0
+        if xlib.XGetWindowProperty(self.dpy, win, atom, 0, 1, 0, AnyPropertyType,
+                                   ctypes.byref(typ), ctypes.byref(fmt), ctypes.byref(n),
+                                   ctypes.byref(after), ctypes.byref(data)) == Success and data.value:
+            if n.value and fmt.value == 32:
+                pid = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[0]
+            xlib.XFree(data)
+        return pid
 
     def shape(self, win, kind):
         n, order = ctypes.c_int(), ctypes.c_int()
@@ -379,6 +417,8 @@ def main():
                     help="WM_CLASS text identifying Bongo Cat's windows")
     ap.add_argument("--parent-pid", type=int, default=0)
     ap.add_argument("--test", action="store_true", help="only report what is found")
+    ap.add_argument("--grabs", action="store_true",
+                    help="only check whether another X11 program has taken the mouse or keyboard")
     args = ap.parse_args()
 
     if not xlib or not xext:
@@ -390,6 +430,15 @@ def main():
     except RuntimeError as e:
         log("%s - mouse fix disabled" % e)
         return 1
+
+    if args.grabs:
+        g = x.grab_test()
+        for what in ("mouse", "keyboard"):
+            print("%-9s %s" % (what + ":", GRAB_RESULTS.get(g[what], "code %d" % g[what])))
+        if 1 in g.values() or 4 in g.values():
+            print("-> another X11 program has claimed input; Bongo Cat gets none until it lets go")
+        xlib.XCloseDisplay(x.dpy)
+        return 0
 
     running = True
 

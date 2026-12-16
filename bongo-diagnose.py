@@ -445,9 +445,91 @@ def processes():
         say("  nothing Bongo Cat related is running")
 
 
+def app_name(appid):
+    for root in steam_roots():
+        for lib in libraries(root):
+            acf = os.path.join(lib, "steamapps", "appmanifest_%s.acf" % appid)
+            if os.path.exists(acf):
+                m = re.search(r'"name"\s+"([^"]+)"', read(acf))
+                if m:
+                    return m.group(1)
+    return "AppId %s" % appid
+
+
+def x11_input():
+    head("WHO GETS YOUR MOUSE AND KEYBOARD (X11 grabs, other games still running)")
+    # 1) has another X11 program claimed the mouse or keyboard?
+    here = os.path.dirname(os.path.abspath(__file__))
+    x = None
+    try:
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import mousecatcher as mc
+        if not mc.xlib or not mc.xext:
+            raise RuntimeError("libX11/libXext not found")
+        mc._setup_prototypes()
+        x = mc.X()
+    except Exception as e:                  # never let this break the report
+        say("  can't check X11: %s" % e)
+    if x:
+        g = x.grab_test()
+        for what in ("mouse", "keyboard"):
+            say("  %-9s %s" % (what + ":", mc.GRAB_RESULTS.get(g[what], "code %d" % g[what])))
+        if 1 in g.values() or 4 in g.values():
+            say("  -> another X11 program has claimed input: Bongo Cat (and every X11 app) gets")
+            say("     none of it until that program lets go or closes")
+        rows = []
+        for w in x.client_list():
+            cls = x.wm_class(w)
+            if APPID in cls:
+                continue
+            geo = x.geometry(w)
+            rows.append("%-34s pid %-7s %s" % (cls[:34] or "(no class)", x.window_pid(w) or "?",
+                        ("%dx%d %s" % (geo[2], geo[3], "visible" if geo[4] else "hidden")) if geo else ""))
+        say("  X11 windows of other programs (%d):" % len(rows))
+        for r in rows[:25]:
+            say("    " + r)
+        if len(rows) > 25:
+            say("    ... and %d more" % (len(rows) - 25))
+
+    # 2) other Steam games and Wine programs still running
+    games, wine = {}, {}
+    for p in glob.glob("/proc/[0-9]*"):
+        try:
+            args = [a.decode(errors="replace") for a in open(p + "/cmdline", "rb").read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not args:
+            continue
+        line = " ".join(args)
+        m = re.search(r"SteamLaunch AppId=(\d+)", line)
+        if m and m.group(1) != APPID and os.path.basename(args[0]) == "reaper":
+            games[m.group(1)] = True
+        if re.match(r"^[A-Za-z]:\\", args[0]):          # a Windows program under Wine
+            try:
+                env = open(p + "/environ", "rb").read()
+            except OSError:
+                env = b""
+            pm = re.search(rb"compatdata/(\d+)", env)
+            prefix = pm.group(1).decode() if pm else "?"
+            if prefix != APPID:
+                wine.setdefault(prefix, []).append(args[0].replace("\\", "/").split("/")[-1])
+    if games:
+        for appid in sorted(games):
+            say("  other Steam game still running: %s (AppId %s)" % (app_name(appid), appid))
+    else:
+        say("  other Steam games still running: none")
+    for prefix in sorted(wine):
+        names = sorted(set(wine[prefix]))
+        label = app_name(prefix) if prefix != "?" else "unknown prefix"
+        say("  Wine programs still running for %s: %s" % (label, ", ".join(names)[:200]))
+    if not wine:
+        say("  Wine programs of other games: none")
+
+
 def main():
     say("Bongo Cat on Linux - diagnostics, %s" % time.strftime("%Y-%m-%d %H:%M"))
-    for fn in (system, kde, screens, input_devices, steam, bridge, game, registry, controller_driver, proton_log, processes):
+    for fn in (system, kde, screens, input_devices, steam, bridge, game, registry, controller_driver, proton_log, processes, x11_input):
         section(fn)
     desktop = os.path.join(HOME, "Desktop")
     target = os.path.join(desktop if os.path.isdir(desktop) else HOME, "bongo-diagnostics.txt")
