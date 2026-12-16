@@ -14,13 +14,12 @@ you turned that off in config.env, switches the Transparency Fix back on.
 Nothing else in the file is touched. It only runs while the prefix is idle.
 
 It also hides controllers from Bongo Cat (HIDE_CONTROLLERS in config.env).
-Bongo Cat froze whenever a controller disappeared, which happens every time
-you close a game that uses Steam Input: Steam removes that game's virtual
-controller. Bongo Cat's own controller support is off by default and the
-bridge reads controllers on the Linux side, so Bongo Cat doesn't need to see
-them. This sets three switches of Wine's controller driver in the prefix's
-system.reg; your keyboard and mouse are not affected. Skipped while Bongo
-Cat's own Controller Support is on.
+Bongo Cat's own controller support is off by default and the bridge reads
+controllers on the Linux side, so Bongo Cat doesn't need to see them, and
+Steam Input adds and removes a virtual controller for every game you open
+or close. This sets three switches of Wine's controller driver in the
+prefix's system.reg; your keyboard and mouse are not affected. Skipped while
+Bongo Cat's own Controller Support is on.
 
     python3 prelaunch.py                    # normal use (prefix from Steam's env)
     python3 prelaunch.py --prefix PATH      # point it at a prefix by hand
@@ -261,7 +260,7 @@ def fix_system_reg(pfx, hide):
         end += 0 if old else 1
     if not changed_any:
         return None
-    return (["controllers hidden from Bongo Cat (it froze when a game's controller disappeared)"],
+    return (["controllers hidden from Bongo Cat (the bridge counts them instead)"],
             lambda: write_reg(reg, text, nl, lines))
 
 

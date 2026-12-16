@@ -61,14 +61,14 @@ CFG
     if ! grep -q '^HIDE_CONTROLLERS=' "$DEST/config.env"; then
         cat >> "$DEST/config.env" <<'CFG'
 
-# Hide controllers from Bongo Cat itself. It froze (no animation, menu dead)
-# whenever a controller disappeared, e.g. every time you closed a game that
-# uses Steam Input. The bridge above still counts your controller.
+# Hide controllers from Bongo Cat itself. It doesn't need them (the bridge
+# above counts your controller), and Steam Input adds and removes one for
+# every game you open or close.
 #   auto = hide them, unless Bongo Cat's own Controller Support is on (default)
 #   off  = let Bongo Cat see controllers
 HIDE_CONTROLLERS=auto
 CFG
-        ok "added HIDE_CONTROLLERS=auto (stops Bongo Cat freezing when you close a game)"
+        ok "added HIDE_CONTROLLERS=auto (Bongo Cat no longer sees controllers; the bridge counts them)"
     fi
     if ! grep -q '^TRANSPARENCY_FIX=' "$DEST/config.env"; then
         cat >> "$DEST/config.env" <<'CFG'

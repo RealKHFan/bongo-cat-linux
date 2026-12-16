@@ -160,7 +160,7 @@ Every button counts as its own tap, so pressing three at once counts three. Movi
 
 **Leave Bongo Cat's own Controller Support option off.** Under Proton it only sees your controller while no other game is using it through Steam Input, which is exactly when you'd want it most. If you switch it on anyway, the bridge notices and leaves controllers to Bongo Cat, so nothing counts twice (see `CONTROLLER` under Settings).
 
-The bridge also hides controllers from Bongo Cat itself, because Bongo Cat froze whenever a controller disappeared. That happens every time you close a game that uses Steam Input, since Steam then removes that game's virtual controller. Your keyboard and mouse aren't affected, and the bridge still counts the controller.
+The bridge also hides controllers from Bongo Cat itself. Bongo Cat doesn't need them, since the bridge counts your controller, and this keeps it out of the controller coming and going that Steam Input does for every game you open or close. Your keyboard and mouse aren't affected.
 
 ---
 
@@ -182,7 +182,7 @@ Open `~/.local/share/bongo-bridge/config.env` in a text editor, change a value, 
 | `MOUSE_CLICKS` | `paw` (default), `real`, `off` | `paw`: every click in another app taps a paw, so it counts on the counter. `real` replays it as an actual click, which is **not recommended**: Bongo Cat then also presses whatever button was last under your mouse on the cat, such as a chest. |
 | `CLICK_MODE` | `always` (default), `hover`, `off` | `always` makes the cat always clickable. `hover` only makes it clickable while the mouse is over it and respects Gaming Mode, but doesn't work during Bongo Cat's first-time setup. |
 | `TRANSPARENCY_FIX` | `on` (default), `keep`, `off` | `on` switches Bongo Cat's Transparency Fix on before every start. `keep` only stops the game from resetting it after Steam's Stop. `off` leaves the game's settings alone. |
-| `HIDE_CONTROLLERS` | `auto` (default), `off` | `auto` hides controllers from Bongo Cat itself, so it can't freeze when a game's controller disappears. Skipped while Bongo Cat's own Controller Support is on. `off` lets Bongo Cat see controllers again. |
+| `HIDE_CONTROLLERS` | `auto` (default), `off` | `auto` hides controllers from Bongo Cat itself (the bridge counts them instead). Skipped while Bongo Cat's own Controller Support is on. `off` lets Bongo Cat see controllers again. |
 | `CONTROLLER` | `auto` (default), `on`, `off` | `auto` counts controller presses, unless Bongo Cat's own Controller Support is switched on (then Bongo Cat counts them itself). `on` always counts them here, `off` never. |
 | `TRANSPARENCY_MODE` | `off` | Only for GE-Proton experiments; leave it `off` |
 | `BRIDGE_PORT` | `47811` | Only change it if a log says the port is in use |
@@ -214,7 +214,7 @@ python3 ~/.local/share/bongo-bridge/bongo-diagnose.py
 | Chests open by themselves, or menu buttons get pressed | You're on `MOUSE_CLICKS=real`. Set it to `paw`. |
 | Clicking the cat sometimes does nothing | Update the bridge (the click fix now reacts within 5 ms instead of 50). If it still happens, `keybridge.log` shows how often Bongo Cat turns click-through back on. |
 | Controller presses don't count | Update the bridge (re-run `bash install.sh`), then relaunch. `keyreader.log` should list *listening to controller: ...*. If it says Bongo Cat's own Controller Support is on, switch that option off in Bongo Cat. If your controller isn't listed at all, check it with `keyreader.py --test` (Step 4). |
-| Cat freezes after you close a game: no animation, the menu won't open, but taps still go through | Update the bridge (re-run `bash install.sh`) and relaunch Bongo Cat. It froze whenever a controller disappeared, which happens each time a game that uses Steam Input closes. `prelaunch.log` should now say *controllers hidden from Bongo Cat*, and Bongo Cat's `Player.log` should no longer list *Joystick connected*. |
+| Cat stops reacting to clicks and F3 after you close another game (taps still count) | Known, not fixed yet; restart Bongo Cat for now. To help find the cause: while it's broken, click the cat a few times, press F3 once, then run the diagnostic and open an issue with the report. `keybridge.log` records where Wine sends each click. |
 | Controller presses count twice | Bongo Cat's own Controller Support is on and `CONTROLLER=on`. Set `CONTROLLER=auto`, or switch Bongo Cat's option off. |
 | Cat doesn't react to typing elsewhere | If `keyreader.log` says *permission denied*, redo Steps 2–3. If `keybridge.log` doesn't exist, the launch options aren't set. |
 | Something acts strange in a menu | Restart Bongo Cat. |
@@ -244,7 +244,7 @@ Why not GE-Proton? GE-Proton 11-6 has its own transparency patch, but with it Bo
 - Steam Input's virtual copy (`28de:11ff`) is skipped, so a press isn't counted twice. Other virtual controllers, such as Sunshine's, are read normally.
 - Some setups also turn controller buttons into key presses. Those echoes are ignored for 50 ms after a controller press.
 - `prelaunch.py --query-controller` checks, read-only, whether Bongo Cat's own Controller Support is on, which is what `CONTROLLER=auto` goes by. It reads the *SDL enabled* line Bongo Cat writes to its own log on every start, and falls back to its saved settings.
-- Bongo Cat froze (no animation, dead menu) whenever a controller disappeared, its log stopping at *Joystick disconnected*. Closing a game that uses Steam Input always does that, because Steam removes the game's virtual controller. So `prelaunch.py` hides controllers from Bongo Cat: it switches off the three ways Wine's controller driver finds controllers (`Enable SDL`, `DisableHidraw`, `DisableInput`). The driver creates its virtual keyboard and mouse before reading those switches, so typing and clicking keep working.
+- Bongo Cat doesn't need to see controllers, and Steam Input adds and removes a virtual controller for every game you open or close. So `prelaunch.py` hides controllers from Bongo Cat: it switches off the three ways Wine's controller driver finds them (`Enable SDL`, `DisableHidraw`, `DisableInput`). The driver creates its virtual keyboard and mouse before reading those switches, so typing and clicking keep working.
 
 **Clicking.** Bongo Cat marks its window as click-through and only lifts that while it sees the mouse over the cat. On Wayland it can't see the mouse over normal Linux apps, so the cat stays unclickable.
 
@@ -280,7 +280,7 @@ To hide controllers from Bongo Cat, it also sets three values, plus a marker val
 | `keybridge.exe` | `keybridge.c`, compiled |
 | `mousecatcher.py` | Optional hover-mode helper (uses the system's libX11/libXext) |
 | `keep-cat-on-top.py` | Optional: one KWin rule so the cat stays above other windows (KDE) |
-| `prelaunch.py` | Runs before every start: undoes Bongo Cat's "unclean quit" reset of its Transparency Fix, hides controllers from Bongo Cat so it can't freeze, and tells the launcher whether Bongo Cat's own controller support is on |
+| `prelaunch.py` | Runs before every start: undoes Bongo Cat's "unclean quit" reset of its Transparency Fix, hides controllers from Bongo Cat, and tells the launcher whether Bongo Cat's own controller support is on |
 | `bongo-diagnose.py` | Collects logs and settings into one file for bug reports (read-only) |
 | `build-helper.sh` | Rebuilds `keybridge.exe` from source |
 | `uninstall.sh` | Removes the installed files |
@@ -310,6 +310,7 @@ The included binary's SHA-256 is `0951574a8324f2ee71a2fe89995147e0c1f7cd63026edf
 - Your actual keys never leave `keyreader.py`. It sends only which side of the keyboard you hit, as the next free letter from that side's pool, and only to your own machine. The letter carries no trace of the key you pressed.
 - The same goes for controllers: only which side gets a paw tap is forwarded, never which button. Sticks, motion sensors and touchpads aren't read at all.
 - `keybridge.exe` only ever presses the letters A–Z and the left mouse button. No modifiers, no function keys, no shortcuts.
+- To track down the unclickable-cat bug, `keybridge.log` notes where on screen your clicks on Bongo Cat's own window land, which window Wine hands them to, and when F1–F12 reach Bongo Cat. It never notes letters or what you type elsewhere.
 - The click fix only changes the click-through flag of windows that use Bongo Cat's Transparency Fix.
 - Being in the `input` group lets any program running as you read keyboard input. Tools like Input Remapper need the same access. To leave the group again, run `sudo gpasswd -d $USER input` and log out.
 - In `CLICK_MODE=always`, Bongo Cat's Gaming Mode can no longer block clicks on the cat. Use `hover` if you rely on Gaming Mode.
