@@ -24,6 +24,8 @@ USER = os.environ.get("USER") or os.path.basename(HOME)
 BRIDGE = os.path.join(HOME, ".local", "share", "bongo-bridge")
 
 KNOWN_BRIDGE_BUILDS = {
+    "dea4c7cd0782cdd33e47d5198367e55581411660541f6e7d8a386b0ac1c37170":
+        "Dec 2026 (quits with Bongo Cat, logs where Wine sends clicks)",
     "f3c31198524c742086c75c4e9811fdf75dce8cb5215a96ba87f80b405c6d16a5":
         "Dec 2026 (logs where Wine sends clicks, for the unclickable-cat bug)",
     "0951574a8324f2ee71a2fe89995147e0c1f7cd63026edf1700f5415837bc9d17":
