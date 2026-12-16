@@ -103,12 +103,27 @@ class XEvent(ctypes.Union):
     _fields_ = [("type", ctypes.c_int), ("pad", ctypes.c_long * 24)]
 
 
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", Window), ("message_type", Atom),
+                ("format", ctypes.c_int), ("l", ctypes.c_long * 5)]
+
+
+class XButtonEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", Window), ("root", Window),
+                ("subwindow", Window), ("time", ctypes.c_ulong), ("x", ctypes.c_int),
+                ("y", ctypes.c_int), ("x_root", ctypes.c_int), ("y_root", ctypes.c_int),
+                ("state", ctypes.c_uint), ("button", ctypes.c_uint), ("same_screen", ctypes.c_int)]
+
+
 # constants
 InputOutput, InputOnly, TrueColor, AllocNone = 1, 2, 4, 0
 CWBackPixel, CWBorderPixel, CWOverrideRedirect, CWEventMask, CWColormap = 1 << 1, 1 << 3, 1 << 9, 1 << 11, 1 << 13
 EnterWindowMask, PointerMotionMask, ButtonPressMask = 1 << 4, 1 << 6, 1 << 2
 ButtonReleaseMask, GrabModeAsync, CurrentTime = 1 << 3, 1, 0
 KeyPressMask = 1 << 0
+ButtonRelease, ClientMessage, SubstructureNotifyMask, Button1Mask = 5, 33, 1 << 19, 1 << 8
 GRAB_RESULTS = {0: "free", 1: "TAKEN by another X11 program", 2: "unknown (invalid time)",
                 3: "unknown (not viewable)", 4: "FROZEN by another X11 program"}
 MotionNotify, EnterNotify, ButtonPress = 6, 7, 4
@@ -180,6 +195,8 @@ def _setup_prototypes():
                                 ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
                                 ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
                                 ctypes.POINTER(ctypes.c_uint)]
+    x.XSendEvent.argtypes = [Display_p, Window, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    x.XSelectInput.argtypes = [Display_p, Window, ctypes.c_long]
     x.XSetErrorHandler.argtypes = [ErrorHandler]
     x.XSetErrorHandler.restype = ctypes.c_void_p
     e.XShapeQueryExtension.argtypes = [Display_p, ctypes.POINTER(ctypes.c_int),
@@ -514,6 +531,88 @@ def watch_pointer(x, seconds, wm_class="steam_app_" + APPID, out=print):
         out("-> X never saw the pointer over the cat")
 
 
+def poke_cat(x, wm_class="steam_app_" + APPID, log_path=None, out=print):
+    """Ask Bongo Cat's window directly, through X, whether it still reads its X
+    events: a ping it should answer, then a fake click sent to the program that
+    created the window, then one sent to whoever listens for clicks on it.
+    keybridge.log shows whether Wine got each click."""
+    log_path = log_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "keybridge.log")
+    cats = [w for w in x.client_list() if wm_class in x.wm_class(w)]
+    cats = [w for w in cats if (x.geometry(w) or (0, 0, 0, 0, False))[4]]
+    if not cats:
+        out("Bongo Cat's window not found (is it running and visible?)")
+        return
+    cat = cats[0]
+    cx, cy, width, height, _ = x.geometry(cat)
+    outline = sorted(clip(x.shape(cat, ShapeBounding), width, height),
+                     key=lambda r: r[2] * r[3], reverse=True) or [(0, 0, width, height)]
+    lx, ly = outline[0][0] + outline[0][2] // 2, outline[0][1] + outline[0][3] // 2
+
+    # 1) ping: Wine answers by sending the same message to the root window
+    a_protocols = xlib.XInternAtom(x.dpy, b"WM_PROTOCOLS", 0)
+    a_ping = xlib.XInternAtom(x.dpy, b"_NET_WM_PING", 0)
+    token = int(time.time()) & 0x7FFFFFFF
+    xlib.XSelectInput(x.dpy, x.root, SubstructureNotifyMask)
+    ping = XClientMessageEvent(type=ClientMessage, send_event=1, window=cat,
+                               message_type=a_protocols, format=32)
+    ping.l[0], ping.l[1], ping.l[2] = a_ping, token, cat
+    xlib.XSendEvent(x.dpy, cat, 0, 0, ctypes.byref(ping))
+    xlib.XFlush(x.dpy)
+    start, answered = time.monotonic(), None
+    ev = XEvent()
+    fd = xlib.XConnectionNumber(x.dpy)
+    while answered is None and time.monotonic() - start < 3.0:
+        while xlib.XPending(x.dpy):
+            xlib.XNextEvent(x.dpy, ctypes.byref(ev))
+            if ev.type == ClientMessage:
+                cm = ctypes.cast(ctypes.byref(ev), ctypes.POINTER(XClientMessageEvent)).contents
+                if cm.message_type == a_protocols and cm.l[0] == a_ping and cm.l[1] == token:
+                    answered = time.monotonic() - start
+        if answered is None:
+            select.select([fd], [], [], 0.05)
+    xlib.XSelectInput(x.dpy, x.root, 0)
+    out("ping to Bongo Cat's window: %s" % (
+        "answered in %d ms (it still reads its X events)" % (answered * 1000) if answered is not None
+        else "NO answer within 3 s  <-- it doesn't read its X events at all"))
+
+    # 2) and 3) fake clicks on the cat
+    def log_size():
+        try:
+            return os.path.getsize(log_path)
+        except OSError:
+            return None
+
+    def new_click_lines(since):
+        if since is None:
+            return None
+        try:
+            with open(log_path, "r", errors="replace") as f:
+                f.seek(since)
+                return [l.strip() for l in f if "click at" in l]
+        except OSError:
+            return None
+
+    for label, mask in (("to the program that created the window", 0),
+                        ("to whoever listens for clicks on it", ButtonPressMask | ButtonReleaseMask)):
+        before = log_size()
+        for etype, state in ((ButtonPress, 0), (ButtonRelease, Button1Mask)):
+            b = XButtonEvent(type=etype, send_event=1, window=cat, root=x.root, subwindow=0,
+                             time=0, x=lx, y=ly, x_root=cx + lx, y_root=cy + ly,
+                             state=state, button=1, same_screen=1)
+            xlib.XSendEvent(x.dpy, cat, 0, mask, ctypes.byref(b))
+            xlib.XFlush(x.dpy)
+            time.sleep(0.08)
+        time.sleep(1.5)                       # keybridge notes clicks within a quarter second
+        lines = new_click_lines(before)
+        if lines is None:
+            out("fake click %s: sent (no keybridge.log to check)" % label)
+        elif lines:
+            out("fake click %s: Wine got it - %s" % (label, lines[-1].split("] ", 1)[-1]))
+        else:
+            out("fake click %s: Wine did NOT get it" % label)
+        time.sleep(1.0)
+
+
 # ---------------------------------------------------------------- the catcher window
 
 class Catcher:
@@ -637,6 +736,9 @@ def main():
                     help="only show which window X gives clicks on the cat to")
     ap.add_argument("--watch", type=int, nargs="?", const=20, metavar="SECONDS",
                     help="watch what X sees of the mouse for a while (default 20 s)")
+    ap.add_argument("--poke", action="store_true",
+                    help="ping Bongo Cat's window and send it fake clicks, to see whether it reads them")
+    ap.add_argument("--log", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if not xlib or not xext:
@@ -648,6 +750,11 @@ def main():
     except RuntimeError as e:
         log("%s - mouse fix disabled" % e)
         return 1
+
+    if args.poke:
+        poke_cat(x, args.wm_class, args.log)
+        xlib.XCloseDisplay(x.dpy)
+        return 0
 
     if args.watch:
         watch_pointer(x, args.watch, args.wm_class)
