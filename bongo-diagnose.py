@@ -478,6 +478,8 @@ def x11_input():
         if 1 in g.values() or 4 in g.values():
             say("  -> another X11 program has claimed input: Bongo Cat (and every X11 app) gets")
             say("     none of it until that program lets go or closes")
+        for line in mc.click_report(x):
+            say("  " + line)
         rows = []
         for w in x.client_list():
             cls = x.wm_class(w)

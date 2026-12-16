@@ -108,6 +108,7 @@ InputOutput, InputOnly, TrueColor, AllocNone = 1, 2, 4, 0
 CWBackPixel, CWBorderPixel, CWOverrideRedirect, CWEventMask, CWColormap = 1 << 1, 1 << 3, 1 << 9, 1 << 11, 1 << 13
 EnterWindowMask, PointerMotionMask, ButtonPressMask = 1 << 4, 1 << 6, 1 << 2
 ButtonReleaseMask, GrabModeAsync, CurrentTime = 1 << 3, 1, 0
+KeyPressMask = 1 << 0
 GRAB_RESULTS = {0: "free", 1: "TAKEN by another X11 program", 2: "unknown (invalid time)",
                 3: "unknown (not viewable)", 4: "FROZEN by another X11 program"}
 MotionNotify, EnterNotify, ButtonPress = 6, 7, 4
@@ -174,6 +175,7 @@ def _setup_prototypes():
     x.XGrabKeyboard.argtypes = [Display_p, Window, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_ulong]
     x.XUngrabKeyboard.argtypes = [Display_p, ctypes.c_ulong]
+    x.XGetInputFocus.argtypes = [Display_p, ctypes.POINTER(Window), ctypes.POINTER(ctypes.c_int)]
     x.XSetErrorHandler.argtypes = [ErrorHandler]
     x.XSetErrorHandler.restype = ctypes.c_void_p
     e.XShapeQueryExtension.argtypes = [Display_p, ctypes.POINTER(ctypes.c_int),
@@ -275,6 +277,115 @@ class X:
         xlib.XSync(self.dpy, 0)
         return {"mouse": m, "keyboard": k}
 
+    def stacking(self):
+        """KDE's stacking order of managed windows, bottom first (_NET_CLIENT_LIST_STACKING)."""
+        typ, fmt = Atom(), ctypes.c_int()
+        n, after, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        atom = xlib.XInternAtom(self.dpy, b"_NET_CLIENT_LIST_STACKING", 0)
+        wins = []
+        if xlib.XGetWindowProperty(self.dpy, self.root, atom, 0, 4096, 0, AnyPropertyType,
+                                   ctypes.byref(typ), ctypes.byref(fmt), ctypes.byref(n),
+                                   ctypes.byref(after), ctypes.byref(data)) == Success and data.value:
+            arr = ctypes.cast(data, ctypes.POINTER(Window))
+            wins = [arr[i] for i in range(n.value)]
+            xlib.XFree(data)
+        return wins
+
+    def click_owner(self, x, y):
+        """The top-level window X itself hands a click at screen point (x, y) to.
+        Xwayland goes by X's own stacking order and input shapes for this, which
+        can differ from the order KDE shows on screen."""
+        for w in reversed(self.children(self.root)):     # XQueryTree lists bottom to top
+            attr = XWindowAttributes()
+            if not xlib.XGetWindowAttributes(self.dpy, w, ctypes.byref(attr)) \
+                    or attr.map_state != IsViewable:
+                continue
+            lx, ly = x - attr.x - attr.border_width, y - attr.y - attr.border_width
+            if not (0 <= lx < attr.width and 0 <= ly < attr.height):
+                continue
+            if any(rx <= lx < rx + rw and ry <= ly < ry + rh
+                   for rx, ry, rw, rh in self.shape(w, ShapeInput)):
+                return w
+        return self.root
+
+    def attrs(self, win):
+        attr = XWindowAttributes()
+        return attr if xlib.XGetWindowAttributes(self.dpy, win, ctypes.byref(attr)) else None
+
+    def deliver_path(self, top, x, y):
+        """Windows from `top` down to the deepest one under screen point (x, y),
+        the way X looks for the window that gets a click."""
+        path = [top]
+        a = self.attrs(top)
+        if a is None:
+            return path
+        ox, oy = a.x + a.border_width, a.y + a.border_width     # top's inside, in screen coords
+        win = top
+        while True:
+            for c in reversed(self.children(win)):
+                ca = self.attrs(c)
+                if ca is None or ca.map_state != IsViewable:
+                    continue
+                lx, ly = x - ox - ca.x - ca.border_width, y - oy - ca.y - ca.border_width
+                if 0 <= lx < ca.width and 0 <= ly < ca.height and any(
+                        rx <= lx < rx + rw and ry <= ly < ry + rh
+                        for rx, ry, rw, rh in self.shape(c, ShapeInput)):
+                    path.append(c)
+                    ox, oy = ox + ca.x + ca.border_width, oy + ca.y + ca.border_width
+                    win = c
+                    break
+            else:
+                return path
+
+    def listener(self, path, mask):
+        """The window in `path` (deepest first) that X hands an event of `mask` to:
+        the first one somebody selected it on. None if it can't reach anyone."""
+        for w in reversed(path):
+            a = self.attrs(w)
+            if a is None:
+                continue
+            if a.all_event_masks & mask:
+                return w
+            if a.do_not_propagate_mask & mask:
+                return None
+        return None
+
+    def ancestors(self, win):
+        """win's chain up to (not including) the root, top-level first."""
+        chain = []
+        while win and win != self.root and len(chain) < 32:
+            chain.insert(0, win)
+            root, parent = Window(), Window()
+            kids, n = ctypes.POINTER(Window)(), ctypes.c_uint()
+            if not xlib.XQueryTree(self.dpy, win, ctypes.byref(root), ctypes.byref(parent),
+                                   ctypes.byref(kids), ctypes.byref(n)):
+                break
+            if n.value:
+                xlib.XFree(kids)
+            win = parent.value
+        return chain or [win]
+
+    def input_focus(self):
+        win, revert = Window(), ctypes.c_int()
+        xlib.XGetInputFocus(self.dpy, ctypes.byref(win), ctypes.byref(revert))
+        return win.value
+
+    def client_of(self, win):
+        """The window carrying WM_CLASS: win itself or a child (window manager frames)."""
+        if win == self.root or self.wm_class(win):
+            return win
+        for c in self.children(win):
+            if self.wm_class(c):
+                return c
+        return win
+
+    def describe(self, win):
+        if win == self.root:
+            return "nothing (the desktop)"
+        cls = self.wm_class(win)
+        pid = self.window_pid(win)
+        return "%s%s" % (cls or "unnamed window 0x%x" % win, " (pid %d)" % pid if pid else "")
+
     def window_pid(self, win):
         """_NET_WM_PID of a window, or 0."""
         typ, fmt = Atom(), ctypes.c_int()
@@ -298,6 +409,64 @@ class X:
                      if p[i].width and p[i].height]
             xlib.XFree(p)
         return rects
+
+
+def click_report(x, wm_class="steam_app_" + APPID):
+    """Lines saying which window X gives clicks on Bongo Cat to, and the stacking
+    order of the windows covering the cat's screen in X and in KDE."""
+    lines = []
+    cats = [w for w in x.client_list() if wm_class in x.wm_class(w)]
+    for cat in cats:
+        geo = x.geometry(cat)
+        if not geo or not geo[4]:
+            continue
+        cx, cy, width, height, _ = geo
+        outline = sorted(clip(x.shape(cat, ShapeBounding), width, height),
+                         key=lambda r: r[2] * r[3], reverse=True)
+        if not outline or outline[0] == (0, 0, width, height):
+            outline = [(0, 0, width, height)]
+        points = [(cx + r[0] + r[2] // 2, cy + r[1] + r[3] // 2) for r in outline[:3]]
+        for px, py in points:
+            top = x.click_owner(px, py)
+            owner = x.client_of(top)
+            ok = wm_class in x.wm_class(owner)
+            lines.append("a click on the cat at %d,%d goes to: %s%s" % (
+                px, py, "Bongo Cat (good)" if ok else x.describe(owner),
+                "" if ok else "  <-- NOT Bongo Cat: X stacks that window above the cat"))
+            if ok:
+                path = x.deliver_path(top, px, py)
+                got = x.listener(path, ButtonPressMask)
+                lines.append("   ... X hands it to window 0x%x%s" % (path[-1], (
+                    "; listening for clicks: 0x%x (good)" % got) if got else
+                    "; NOBODY in Bongo Cat listens for clicks there, so X drops it  <-- problem"))
+        focus = x.input_focus()
+        if focus > 1:
+            chain = x.ancestors(focus)                  # top-level first, focus last
+            mine = any(wm_class in x.wm_class(w) for w in chain) or \
+                wm_class in x.wm_class(x.client_of(chain[0]))
+            if mine:
+                got = x.listener(chain, KeyPressMask)
+                lines.append("keyboard focus: Bongo Cat window 0x%x; listening for keys: %s" % (
+                    focus, "yes (good)" if got else "NO  <-- problem"))
+            else:
+                lines.append("keyboard focus: %s (click the cat first to check Bongo Cat's keys)"
+                             % x.describe(x.client_of(chain[0])))
+
+        def overlaps(w):
+            g = x.geometry(w)
+            return g and g[4] and g[0] < cx + width and cx < g[0] + g[2] \
+                and g[1] < cy + height and cy < g[1] + g[3]
+        x_order = [x.client_of(w) for w in reversed(x.children(x.root))]
+        x_order = [w for w in dict.fromkeys(x_order) if x.wm_class(w) and overlaps(w)]
+        kde_order = [w for w in reversed(x.stacking()) if overlaps(w)]
+        lines.append("windows over the cat's screen, top first, as X stacks them: "
+                     + (", ".join(x.wm_class(w).split()[-1] for w in x_order[:8]) or "?"))
+        if kde_order:
+            lines.append("... and as KDE stacks them:                     "
+                         + ", ".join(x.wm_class(w).split()[-1] for w in kde_order[:8]))
+    if not lines:
+        lines.append("Bongo Cat's window not found (is it running and visible?)")
+    return lines
 
 
 # ---------------------------------------------------------------- the catcher window
@@ -419,6 +588,8 @@ def main():
     ap.add_argument("--test", action="store_true", help="only report what is found")
     ap.add_argument("--grabs", action="store_true",
                     help="only check whether another X11 program has taken the mouse or keyboard")
+    ap.add_argument("--clicks", action="store_true",
+                    help="only show which window X gives clicks on the cat to")
     args = ap.parse_args()
 
     if not xlib or not xext:
@@ -430,6 +601,12 @@ def main():
     except RuntimeError as e:
         log("%s - mouse fix disabled" % e)
         return 1
+
+    if args.clicks:
+        for line in click_report(x, args.wm_class):
+            print(line)
+        xlib.XCloseDisplay(x.dpy)
+        return 0
 
     if args.grabs:
         g = x.grab_test()
