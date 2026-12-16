@@ -176,6 +176,10 @@ def _setup_prototypes():
                                 ctypes.c_ulong]
     x.XUngrabKeyboard.argtypes = [Display_p, ctypes.c_ulong]
     x.XGetInputFocus.argtypes = [Display_p, ctypes.POINTER(Window), ctypes.POINTER(ctypes.c_int)]
+    x.XQueryPointer.argtypes = [Display_p, Window, ctypes.POINTER(Window), ctypes.POINTER(Window),
+                                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                ctypes.POINTER(ctypes.c_uint)]
     x.XSetErrorHandler.argtypes = [ErrorHandler]
     x.XSetErrorHandler.restype = ctypes.c_void_p
     e.XShapeQueryExtension.argtypes = [Display_p, ctypes.POINTER(ctypes.c_int),
@@ -365,6 +369,15 @@ class X:
             win = parent.value
         return chain or [win]
 
+    def pointer(self):
+        """(top-level window under the pointer or 0, x, y, button mask) as X sees it."""
+        root, child = Window(), Window()
+        rx, ry, wx, wy, mask = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_uint()
+        xlib.XQueryPointer(self.dpy, self.root, ctypes.byref(root), ctypes.byref(child),
+                           ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
+                           ctypes.byref(mask))
+        return child.value, rx.value, ry.value, mask.value
+
     def input_focus(self):
         win, revert = Window(), ctypes.c_int()
         xlib.XGetInputFocus(self.dpy, ctypes.byref(win), ctypes.byref(revert))
@@ -467,6 +480,38 @@ def click_report(x, wm_class="steam_app_" + APPID):
     if not lines:
         lines.append("Bongo Cat's window not found (is it running and visible?)")
     return lines
+
+
+def watch_pointer(x, seconds, wm_class="steam_app_" + APPID, out=print):
+    """Live view of what X itself sees of the mouse: which window the pointer is
+    over and which buttons are held. If KDE never passes a click on the cat on
+    to X, the buttons stay "none" while the pointer is over the cat."""
+    out("Move the mouse onto the cat, hold the LEFT button for 2 seconds, let go,")
+    out("then wait. Watching for %d seconds..." % seconds)
+    start = time.monotonic()
+    last = None
+    over_cat = pressed_on_cat = False
+    names = ((1 << 8, "left"), (1 << 9, "middle"), (1 << 10, "right"))
+    while time.monotonic() - start < seconds:
+        child, px, py, mask = x.pointer()
+        owner = x.client_of(child) if child else 0
+        cat = bool(owner) and wm_class in x.wm_class(owner)
+        who = "Bongo Cat" if cat else (x.describe(owner) if owner else
+                                       "no X11 window (a normal Linux app or the desktop)")
+        held = ", ".join(n for bit, n in names if mask & bit) or "none"
+        if (who, held) != last:
+            out("%5.1fs  pointer over: %s at %d,%d | buttons X sees: %s"
+                % (time.monotonic() - start, who, px, py, held))
+            last = (who, held)
+        over_cat |= cat
+        pressed_on_cat |= cat and bool(mask & (1 << 8))
+        time.sleep(0.05)
+    if pressed_on_cat:
+        out("-> X saw your click on the cat: the click gets lost later, in X or Wine")
+    elif over_cat:
+        out("-> X saw the pointer over the cat but NEVER a button: KDE/Xwayland keeps the click")
+    else:
+        out("-> X never saw the pointer over the cat")
 
 
 # ---------------------------------------------------------------- the catcher window
@@ -590,6 +635,8 @@ def main():
                     help="only check whether another X11 program has taken the mouse or keyboard")
     ap.add_argument("--clicks", action="store_true",
                     help="only show which window X gives clicks on the cat to")
+    ap.add_argument("--watch", type=int, nargs="?", const=20, metavar="SECONDS",
+                    help="watch what X sees of the mouse for a while (default 20 s)")
     args = ap.parse_args()
 
     if not xlib or not xext:
@@ -601,6 +648,11 @@ def main():
     except RuntimeError as e:
         log("%s - mouse fix disabled" % e)
         return 1
+
+    if args.watch:
+        watch_pointer(x, args.watch, args.wm_class)
+        xlib.XCloseDisplay(x.dpy)
+        return 0
 
     if args.clicks:
         for line in click_report(x, args.wm_class):
