@@ -51,6 +51,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <wchar.h>
+#include <string.h>
 
 #define DEFAULT_PORT      47811
 #define BRIDGE_MAGIC      ((ULONG_PTR)0x0B0C0CA7u)  /* tags our own injected events */
@@ -65,6 +66,9 @@
 #define MAX_HIDDEN          16   /* windows we can shield during a click */
 #define MAX_CATS             4   /* colour-keyed Bongo Cat windows we track */
 #define FIX_SCAN_MS        500   /* full window scan; known cat windows: every tick */
+#define PROBE_MS           250   /* input probe (diagnostics only), see below */
+#define MAX_PROBE_CLICKS     8   /* clicks remembered between two probe ticks */
+#define MAX_PROBE_LOGS      30   /* "click at" lines per minute */
 
 static volatile LONG g_last_real_key = 0;    /* GetTickCount() of last real key Wine saw */
 static volatile LONG g_last_real_click = 0;  /* ... and last real mouse click */
@@ -74,6 +78,14 @@ static unsigned short g_port = DEFAULT_PORT;
 static BOOL g_force_clickable = FALSE;
 static BOOL g_real_mouse = FALSE;
 static CRITICAL_SECTION g_lock;
+
+/* input probe: filled by the hooks, read by the worker */
+static CRITICAL_SECTION g_probe_lock;
+static POINT g_probe_pts[MAX_PROBE_CLICKS];
+static int g_probe_n;
+static volatile LONG g_real_clicks_min = 0;  /* real clicks Wine got this minute */
+static volatile LONG g_real_keys_min = 0;    /* ... and real key presses */
+static volatile LONG g_real_fkey = 0;        /* last F1-F12 Wine got, 0 = none */
 
 static void logmsg(const char *fmt, ...)
 {
@@ -108,6 +120,11 @@ static LRESULT CALLBACK kb_hook(int code, WPARAM wp, LPARAM lp)
         if (k->dwExtraInfo != BRIDGE_MAGIC && !(k->flags & LLKHF_INJECTED)) {
             LONG now = (LONG)GetTickCount();
             InterlockedExchange(&g_last_real_key, now ? now : 1);
+            if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+                InterlockedIncrement(&g_real_keys_min);
+                if (k->vkCode >= VK_F1 && k->vkCode <= VK_F12)
+                    InterlockedExchange(&g_real_fkey, (LONG)(k->vkCode - VK_F1 + 1));
+            }
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
@@ -121,8 +138,13 @@ static LRESULT CALLBACK mouse_hook(int code, WPARAM wp, LPARAM lp)
             LONG now = (LONG)GetTickCount();
             InterlockedExchange(&g_last_real_click, now ? now : 1);
             if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
-                wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN)
+                wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN) {
                 InterlockedIncrement(&g_real_downs);
+                InterlockedIncrement(&g_real_clicks_min);
+                EnterCriticalSection(&g_probe_lock);
+                if (g_probe_n < MAX_PROBE_CLICKS) g_probe_pts[g_probe_n++] = m->pt;
+                LeaveCriticalSection(&g_probe_lock);
+            }
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
@@ -394,6 +416,144 @@ static void log_cat_windows(void)
     }
 }
 
+/* ---- Input probe (diagnostics only, changes nothing) ---------------------
+ * After another game closes, Bongo Cat can stop reacting to the mouse and F3
+ * while KDE still hands it the clicks. These lines show where Wine sends each
+ * click, which state Bongo Cat's window is in, and which Wine windows sit
+ * above it, so bongo-diagnose.py's report shows the cause.
+ */
+
+static BOOL is_cat(HWND w)
+{
+    HWND root;
+    int i;
+    if (!w) return FALSE;
+    root = GetAncestor(w, GA_ROOT);
+    for (i = 0; i < g_cat_count; i++)
+        if (g_cats[i] == w || g_cats[i] == root) return TRUE;
+    return FALSE;
+}
+
+static void describe(HWND w, DWORD cat_pid, char *out, size_t n)
+{
+    char cls[64];
+    DWORD pid = 0;
+    if (!w) { snprintf(out, n, "none"); return; }
+    if (is_cat(w)) { snprintf(out, n, "the cat"); return; }
+    if (w == GetDesktopWindow()) { snprintf(out, n, "the desktop"); return; }
+    cls[0] = 0;
+    GetClassNameA(w, cls, sizeof(cls));
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == cat_pid)
+        snprintf(out, n, "another Bongo Cat window %p '%s'", (void *)w, cls);
+    else
+        snprintf(out, n, "window %p '%s' of program %lu", (void *)w, cls, (unsigned long)pid);
+}
+
+typedef struct {
+    HWND cat;
+    RECT rect;
+    DWORD cat_pid;
+    int count;
+    size_t len;
+    char buf[640];
+} AboveScan;
+
+static BOOL CALLBACK above_cat(HWND w, LPARAM lp)
+{
+    AboveScan *a = (AboveScan *)lp;
+    RECT r, both;
+    char d[112];
+    int k;
+    if (w == a->cat) return FALSE;                  /* EnumWindows goes top to bottom: done */
+    if (!IsWindowVisible(w) || !GetWindowRect(w, &r) || !IntersectRect(&both, &r, &a->rect))
+        return TRUE;
+    if (++a->count > 6) return FALSE;
+    describe(w, a->cat_pid, d, sizeof(d));
+    if (a->len >= sizeof(a->buf)) return FALSE;
+    k = snprintf(a->buf + a->len, sizeof(a->buf) - a->len, "%s%s at %ld,%ld %ldx%ld%s",
+                 a->count > 1 ? "; " : "", d, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT) ? " (click-through)" : "");
+    if (k > 0) a->len += (size_t)k;
+    return TRUE;
+}
+
+static void probe_tick(DWORD now, BOOL every_2s)
+{
+    static char last_state[400], last_above[640];
+    static DWORD minute_start;
+    static int logged;
+    char state[400], fg[112], act[112], foc[112], cap[112], where[112];
+    POINT pts[MAX_PROBE_CLICKS];
+    GUITHREADINFO gi;
+    DWORD pid = 0, tid;
+    HWND cat;
+    LONG fkey;
+    int n, i;
+
+    EnterCriticalSection(&g_probe_lock);
+    n = g_probe_n;
+    for (i = 0; i < n; i++) pts[i] = g_probe_pts[i];
+    g_probe_n = 0;
+    LeaveCriticalSection(&g_probe_lock);
+
+    if (now - minute_start >= 60000) { minute_start = now; logged = 0; }
+    fkey = InterlockedExchange(&g_real_fkey, 0);
+    if (fkey) logmsg("Wine got F%ld from your keyboard", fkey);
+
+    if (g_cat_count == 0) return;
+    cat = g_cats[0];
+    tid = GetWindowThreadProcessId(cat, &pid);
+    if (!tid) return;
+
+    ZeroMemory(&gi, sizeof(gi));
+    gi.cbSize = sizeof(gi);
+    if (GetGUIThreadInfo(tid, &gi)) {
+        LONG_PTR style = GetWindowLongPtrW(cat, GWL_STYLE);
+        LONG_PTR ex = GetWindowLongPtrW(cat, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_TRANSPARENT;
+        describe(GetForegroundWindow(), pid, fg, sizeof(fg));
+        describe(gi.hwndActive, pid, act, sizeof(act));
+        describe(gi.hwndFocus, pid, foc, sizeof(foc));
+        describe(gi.hwndCapture, pid, cap, sizeof(cap));
+        snprintf(state, sizeof(state),
+                 "foreground %s, active %s, focus %s, mouse captured by %s%s%s%s%s, style %08lx/%08lx%s",
+                 fg, act, foc, cap,
+                 (gi.flags & GUI_INMOVESIZE) ? ", WINDOW BEING MOVED/RESIZED" : "",
+                 (gi.flags & GUI_INMENUMODE) ? ", in menu mode" : "",
+                 (gi.flags & GUI_POPUPMENUMODE) ? ", popup menu open" : "",
+                 (gi.flags & GUI_SYSTEMMENUMODE) ? ", system menu open" : "",
+                 (unsigned long)style, (unsigned long)ex,
+                 (style & WS_DISABLED) ? " (DISABLED)" : "");
+        if (strcmp(state, last_state) != 0) {
+            strcpy(last_state, state);
+            logmsg("Bongo Cat input: %s", state);
+        }
+    }
+
+    for (i = 0; i < n && logged < MAX_PROBE_LOGS; i++, logged++) {
+        RECT r;
+        describe(WindowFromPoint(pts[i]), pid, where, sizeof(where));
+        logmsg("click at %ld,%ld%s: Wine sends it to %s", pts[i].x, pts[i].y,
+               (GetWindowRect(cat, &r) && PtInRect(&r, pts[i])) ? " (on the cat's window)" : "",
+               where);
+    }
+
+    if (every_2s) {
+        AboveScan a;
+        ZeroMemory(&a, sizeof(a));
+        a.cat = cat;
+        a.cat_pid = pid;
+        if (GetWindowRect(cat, &a.rect)) {
+            EnumWindows(above_cat, (LPARAM)&a);
+            if (a.count == 0) snprintf(a.buf, sizeof(a.buf), "none");
+            if (strcmp(a.buf, last_above) != 0) {
+                strcpy(last_above, a.buf);
+                logmsg("Wine windows above the cat: %s", a.buf);
+            }
+        }
+    }
+}
+
 /* ---- Worker: runs the tap slots and the click fix in one thread ---- */
 
 static DWORD WINAPI worker_thread(LPVOID unused)
@@ -404,6 +564,7 @@ static DWORD WINAPI worker_thread(LPVOID unused)
     DWORD last_tap_log = GetTickCount();
     DWORD last_geometry = 0;
     DWORD last_scan = 0;
+    DWORD last_probe = 0, last_probe_2s = 0;
     (void)unused;
 
     log_screens();
@@ -455,6 +616,13 @@ static DWORD WINAPI worker_thread(LPVOID unused)
             if (fixes > 0)
                 logmsg("click fix: Bongo Cat turned click-through back on %ld times in the last minute",
                        fixes);
+            {
+                LONG clicks = InterlockedExchange(&g_real_clicks_min, 0);
+                LONG keys = InterlockedExchange(&g_real_keys_min, 0);
+                if (clicks || keys)
+                    logmsg("Wine got %ld clicks and %ld key presses from you in the last minute",
+                           clicks, keys);
+            }
             fix_log_start = now;
             fixes = 0;
         }
@@ -470,6 +638,14 @@ static DWORD WINAPI worker_thread(LPVOID unused)
             last_tap_log = now;
         }
         LeaveCriticalSection(&g_lock);
+
+        /* outside the lock: only the worker touches g_cats, and taps keep flowing */
+        if (now - last_probe >= PROBE_MS) {
+            BOOL every_2s = now - last_probe_2s >= 2000;
+            last_probe = now;
+            if (every_2s) last_probe_2s = now;
+            probe_tick(now, every_2s);
+        }
 
         Sleep(TICK_MS);
     }
@@ -539,6 +715,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
 
     open_log();
     InitializeCriticalSection(&g_lock);
+    InitializeCriticalSection(&g_probe_lock);
     g_self_pid = GetCurrentProcessId();
 
     p = getenv("BONGO_BRIDGE_PORT");

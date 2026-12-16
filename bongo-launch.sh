@@ -42,8 +42,8 @@ case "$CONTROLLER" in
     *) CONTROLLER=auto ;;
 esac
 # HIDE_CONTROLLERS: auto (default) / off. auto hides controllers from Bongo Cat
-# itself (it froze when a game's controller disappeared), unless Bongo Cat's own
-# Controller Support is on. The bridge still counts controllers. See prelaunch.py.
+# itself (the bridge counts them instead), unless Bongo Cat's own Controller
+# Support is on. See prelaunch.py.
 : "${HIDE_CONTROLLERS:=auto}"
 case "$HIDE_CONTROLLERS" in
     auto|off) ;;
