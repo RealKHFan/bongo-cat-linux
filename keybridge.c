@@ -95,6 +95,20 @@ static volatile LONG g_real_clicks_min = 0;  /* real clicks Wine got this minute
 static volatile LONG g_real_keys_min = 0;    /* ... and real key presses */
 static volatile LONG g_real_fkey = 0;        /* last F1-F12 Wine got, 0 = none */
 
+/* Low-level hooks form a chain, newest first, and the first hook's answer
+ * decides whether a click or key reaches any window. Bongo Cat installs its
+ * own hook after keybridge starts, so it sits in front. In the broken state
+ * real clicks and keys reached neither Bongo Cat's windows nor keybridge's
+ * hook while everything else worked - what happens when a hook in front
+ * blocks them. So keybridge re-installs its hooks every few seconds to stay
+ * first, still hands everything down the chain (Bongo Cat keeps counting),
+ * and lets real input through even when a hook behind it says block. */
+#define REHOOK_MS         3000
+static HHOOK g_kb_hook, g_mouse_hook;
+static volatile LONG g_blocked_clicks_min = 0;  /* real clicks/moves a later hook blocked */
+static volatile LONG g_blocked_keys_min = 0;
+static volatile LONG g_block_seen = 0;
+
 static void logmsg(const char *fmt, ...)
 {
     SYSTEMTIME t;
@@ -133,26 +147,45 @@ static LRESULT CALLBACK kb_hook(int code, WPARAM wp, LPARAM lp)
                 if (k->vkCode >= VK_F1 && k->vkCode <= VK_F12)
                     InterlockedExchange(&g_real_fkey, (LONG)(k->vkCode - VK_F1 + 1));
             }
+            if (CallNextHookEx(NULL, code, wp, lp) != 0) {   /* a hook behind us said block */
+                if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) InterlockedIncrement(&g_blocked_keys_min);
+                InterlockedExchange(&g_block_seen, 1);
+            }
+            return 0;                                         /* real keys always go through */
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
+/* a real (not injected) click, for the double-count guard and the input probe */
+static void note_real_mouse(WPARAM wp, const MSLLHOOKSTRUCT *m)
+{
+    LONG now = (LONG)GetTickCount();
+    InterlockedExchange(&g_last_real_click, now ? now : 1);
+    if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
+        wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN) {
+        InterlockedIncrement(&g_real_downs);
+        InterlockedIncrement(&g_real_clicks_min);
+        EnterCriticalSection(&g_probe_lock);
+        if (g_probe_n < MAX_PROBE_CLICKS) g_probe_pts[g_probe_n++] = m->pt;
+        LeaveCriticalSection(&g_probe_lock);
+    }
+}
+
 static LRESULT CALLBACK mouse_hook(int code, WPARAM wp, LPARAM lp)
 {
-    if (code == HC_ACTION && wp != WM_MOUSEMOVE && wp != WM_MOUSEWHEEL && wp != WM_MOUSEHWHEEL) {
+    if (code == HC_ACTION) {
         const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
         if (m->dwExtraInfo != BRIDGE_MAGIC && !(m->flags & LLMHF_INJECTED)) {
-            LONG now = (LONG)GetTickCount();
-            InterlockedExchange(&g_last_real_click, now ? now : 1);
-            if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
-                wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN) {
-                InterlockedIncrement(&g_real_downs);
-                InterlockedIncrement(&g_real_clicks_min);
-                EnterCriticalSection(&g_probe_lock);
-                if (g_probe_n < MAX_PROBE_CLICKS) g_probe_pts[g_probe_n++] = m->pt;
-                LeaveCriticalSection(&g_probe_lock);
+            BOOL down = wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
+                        wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN;
+            if (CallNextHookEx(NULL, code, wp, lp) != 0) {   /* a hook behind us said block */
+                if (down) InterlockedIncrement(&g_blocked_clicks_min);
+                InterlockedExchange(&g_block_seen, 1);
             }
+            if (wp != WM_MOUSEMOVE && wp != WM_MOUSEWHEEL && wp != WM_MOUSEHWHEEL)
+                note_real_mouse(wp, m);
+            return 0;                                         /* real mouse input always goes through */
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
@@ -685,6 +718,7 @@ static void probe_tick(DWORD now, BOOL every_2s)
     static char last_state[400], last_above[640];
     static DWORD minute_start;
     static int logged;
+    static BOOL block_logged;
     char state[400], fg[112], act[112], foc[112], cap[112], where[112];
     POINT pts[MAX_PROBE_CLICKS];
     GUITHREADINFO gi;
@@ -700,6 +734,11 @@ static void probe_tick(DWORD now, BOOL every_2s)
     LeaveCriticalSection(&g_probe_lock);
 
     if (now - minute_start >= 60000) { minute_start = now; logged = 0; }
+    if (InterlockedExchange(&g_block_seen, 0) && !block_logged) {
+        block_logged = TRUE;
+        logmsg("another input hook (Bongo Cat's own, most likely) started blocking your real"
+               " clicks/keys - keybridge lets them through to Bongo Cat anyway");
+    }
     fkey = InterlockedExchange(&g_real_fkey, 0);
     if (fkey) logmsg("Wine got F%ld from your keyboard", fkey);
 
@@ -901,9 +940,15 @@ static DWORD WINAPI worker_thread(LPVOID unused)
             {
                 LONG clicks = InterlockedExchange(&g_real_clicks_min, 0);
                 LONG keys = InterlockedExchange(&g_real_keys_min, 0);
+                LONG bclicks = InterlockedExchange(&g_blocked_clicks_min, 0);
+                LONG bkeys = InterlockedExchange(&g_blocked_keys_min, 0);
                 if (clicks || keys)
                     logmsg("Wine got %ld clicks and %ld key presses from you in the last minute",
                            clicks, keys);
+                if (bclicks || bkeys)
+                    logmsg("another input hook (Bongo Cat's own, most likely) tried to block %ld of your"
+                           " clicks and %ld key presses in the last minute - let them through anyway",
+                           bclicks, bkeys);
             }
             fix_log_start = now;
             fixes = 0;
@@ -1025,10 +1070,11 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
            g_port, key_bridge ? "on" : "off", g_force_clickable ? "on" : "off",
            g_real_mouse ? "real clicks" : "paw taps");
 
-    if (!SetWindowsHookExW(WH_KEYBOARD_LL, kb_hook, hinst, 0))
+    if (!(g_kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, kb_hook, hinst, 0)))
         logmsg("keyboard hook failed (%lu) - double-count guard off", GetLastError());
-    if (!SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, hinst, 0))
+    if (!(g_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, hinst, 0)))
         logmsg("mouse hook failed (%lu)", GetLastError());
+    SetTimer(NULL, 0, REHOOK_MS, NULL);       /* keeps our hooks first, see REHOOK_MS */
 
     if (!CreateThread(NULL, 0, worker_thread, NULL, 0, NULL)) {
         logmsg("could not start worker thread");
@@ -1041,6 +1087,14 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
 
     /* Low-level hooks need a message loop on the thread that installed them. */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_TIMER && !msg.hwnd) {
+            /* new hooks go to the front of the chain; drop the old ones after */
+            HHOOK kb = g_kb_hook ? SetWindowsHookExW(WH_KEYBOARD_LL, kb_hook, hinst, 0) : NULL;
+            HHOOK ms = g_mouse_hook ? SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, hinst, 0) : NULL;
+            if (kb) { UnhookWindowsHookEx(g_kb_hook); g_kb_hook = kb; }
+            if (ms) { UnhookWindowsHookEx(g_mouse_hook); g_mouse_hook = ms; }
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
