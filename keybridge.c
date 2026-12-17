@@ -48,6 +48,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include <dbghelp.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -70,6 +72,8 @@
 #define PROBE_MS           250   /* input probe (diagnostics only), see below */
 #define MAX_PROBE_CLICKS     8   /* clicks remembered between two probe ticks */
 #define MAX_PROBE_LOGS      30   /* "click at" lines per minute */
+#define STACK_TRIGGER     L"dump-stack"  /* create this file next to keybridge.exe for a snapshot */
+#define MAX_FRAMES          24
 #define GAME_EXE           L"BongoCat.exe"
 #define GAME_CHECK_MS     1000   /* how often to look at Bongo Cat's process */
 #define GAME_GONE_MS      5000   /* quit this long after Bongo Cat is gone (a restart is faster) */
@@ -563,6 +567,119 @@ static void scan_hung(void)
     }
 }
 
+/* ---- Stack snapshot, on request ---------------------------------------------
+ * In the broken state the part of Bongo Cat that owns its window is waiting
+ * for something and never reads clicks or keys again. To see what it waits
+ * in, create the file "dump-stack" next to keybridge.exe (mousecatcher.py
+ * --stacks does that): each of Bongo Cat's threads is paused for a moment,
+ * where it is gets read, and it's resumed right away. Names are looked up
+ * after resuming. This reads only; it changes nothing in Bongo Cat.
+ */
+static WCHAR g_trigger_path[MAX_PATH];
+
+static void frame_name(HANDLE proc, DWORD64 addr, char *out, size_t n)
+{
+    char buf[sizeof(SYMBOL_INFO) + 200];
+    SYMBOL_INFO *sym = (SYMBOL_INFO *)buf;
+    WCHAR modw[64];
+    char mod[64] = "?";
+    DWORD64 base, disp = 0;
+
+    base = SymGetModuleBase64(proc, addr);
+    if (base && K32GetModuleBaseNameW(proc, (HMODULE)(ULONG_PTR)base, modw, 64))
+        WideCharToMultiByte(CP_UTF8, 0, modw, -1, mod, sizeof(mod), NULL, NULL);
+    ZeroMemory(buf, sizeof(buf));
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 199;
+    if (SymFromAddr(proc, addr, &disp, sym))
+        snprintf(out, n, "%s!%s+0x%llx", mod, sym->Name, (unsigned long long)disp);
+    else if (base)
+        snprintf(out, n, "%s+0x%llx", mod, (unsigned long long)(addr - base));
+    else
+        snprintf(out, n, "0x%llx", (unsigned long long)addr);
+}
+
+/* where one thread is: walked while it's paused, named after it runs again */
+static void dump_thread(HANDLE proc, DWORD tid, BOOL owns_cat)
+{
+    DWORD64 pcs[MAX_FRAMES];
+    STACKFRAME64 f;
+    CONTEXT ctx;
+    HANDLE th;
+    char line[2400], name[160];
+    size_t len;
+    int n = 0, i, k;
+
+    th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!th) return;
+    if (SuspendThread(th) == (DWORD)-1) {
+        CloseHandle(th);
+        return;
+    }
+    ZeroMemory(&ctx, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(th, &ctx)) {
+        ZeroMemory(&f, sizeof(f));
+        f.AddrPC.Offset = ctx.Rip;    f.AddrPC.Mode = AddrModeFlat;
+        f.AddrFrame.Offset = ctx.Rbp; f.AddrFrame.Mode = AddrModeFlat;
+        f.AddrStack.Offset = ctx.Rsp; f.AddrStack.Mode = AddrModeFlat;
+        while (n < (owns_cat ? MAX_FRAMES : 8) &&
+               StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, th, &f, &ctx, NULL,
+                           SymFunctionTableAccess64, SymGetModuleBase64, NULL) && f.AddrPC.Offset)
+            pcs[n++] = f.AddrPC.Offset;
+    }
+    ResumeThread(th);                         /* always, before anything slow */
+    CloseHandle(th);
+
+    len = (size_t)snprintf(line, sizeof(line), "%s thread %lu:",
+                           owns_cat ? "WINDOW" : "      ", (unsigned long)tid);
+    for (i = 0; i < n && len < sizeof(line) - 1; i++) {
+        frame_name(proc, pcs[i], name, sizeof(name));
+        k = snprintf(line + len, sizeof(line) - len, "%s%s", i ? " <- " : " ", name);
+        if (k > 0) len += (size_t)k;
+    }
+    if (n == 0) snprintf(line + len, sizeof(line) - len, " (couldn't read)");
+    logmsg("stack %s", line);
+}
+
+static void dump_stacks(DWORD pid, DWORD window_tid)
+{
+    THREADENTRY32 te;
+    HANDLE proc, snap;
+    int count = 0;
+
+    logmsg("stack snapshot requested (Bongo Cat process %lu, its window belongs to thread %lu)",
+           (unsigned long)pid, (unsigned long)window_tid);
+    proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!proc) {
+        logmsg("stack snapshot: can't open Bongo Cat's process (error %lu)", GetLastError());
+        return;
+    }
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS);
+    if (!SymInitializeW(proc, NULL, TRUE)) {
+        logmsg("stack snapshot: debug help unavailable (error %lu)", GetLastError());
+        CloseHandle(proc);
+        return;
+    }
+    dump_thread(proc, window_tid, TRUE);      /* the interesting one first */
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == pid && te.th32ThreadID != window_tid && count < 80) {
+                    dump_thread(proc, te.th32ThreadID, FALSE);
+                    count++;
+                }
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+    SymCleanup(proc);
+    CloseHandle(proc);
+    logmsg("stack snapshot done (%d other threads)", count);
+}
+
 static void probe_tick(DWORD now, BOOL every_2s)
 {
     static char last_state[400], last_above[640];
@@ -624,6 +741,12 @@ static void probe_tick(DWORD now, BOOL every_2s)
     }
 
     if (every_2s) scan_hung();
+
+    if (every_2s && g_trigger_path[0] &&
+        GetFileAttributesW(g_trigger_path) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(g_trigger_path);
+        dump_stacks(pid, tid);
+    }
 
     if (every_2s) {
         AboveScan a;
@@ -879,6 +1002,14 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
     open_log();
     InitializeCriticalSection(&g_lock);
     InitializeCriticalSection(&g_probe_lock);
+    {
+        WCHAR *slash;
+        if (GetModuleFileNameW(NULL, g_trigger_path, MAX_PATH - 16) &&
+            (slash = wcsrchr(g_trigger_path, L'\\')) != NULL)
+            wcscpy(slash + 1, STACK_TRIGGER);
+        else
+            g_trigger_path[0] = 0;
+    }
     g_self_pid = GetCurrentProcessId();
 
     p = getenv("BONGO_BRIDGE_PORT");

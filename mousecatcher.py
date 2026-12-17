@@ -613,6 +613,38 @@ def poke_cat(x, wm_class="steam_app_" + APPID, log_path=None, out=print):
         time.sleep(1.0)
 
 
+def request_stacks(out=print, timeout=20.0):
+    """Ask keybridge.exe for a snapshot of where Bongo Cat's threads are waiting
+    and print it. keybridge looks for the trigger file every 2 seconds."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    log_path, trigger = os.path.join(here, "keybridge.log"), os.path.join(here, "dump-stack")
+    try:
+        start = os.path.getsize(log_path)
+    except OSError:
+        out("no keybridge.log - is Bongo Cat running with the bridge?")
+        return 1
+    open(trigger, "w").close()
+    out("asked keybridge for a snapshot, waiting...")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        time.sleep(0.5)
+        with open(log_path, "r", errors="replace") as f:
+            f.seek(start)
+            lines = f.read().splitlines()
+        if any("stack snapshot done" in l or "stack snapshot: " in l for l in lines):
+            for l in lines:
+                if "stack" in l:
+                    out(l)
+            return 0
+    try:
+        os.remove(trigger)
+    except OSError:
+        pass
+    out("no snapshot after %d s: this keybridge.exe may be older than the snapshot feature,"
+        " or Bongo Cat's window wasn't found yet" % timeout)
+    return 1
+
+
 # ---------------------------------------------------------------- the catcher window
 
 class Catcher:
@@ -738,8 +770,13 @@ def main():
                     help="watch what X sees of the mouse for a while (default 20 s)")
     ap.add_argument("--poke", action="store_true",
                     help="ping Bongo Cat's window and send it fake clicks, to see whether it reads them")
+    ap.add_argument("--stacks", action="store_true",
+                    help="ask keybridge for a snapshot of where Bongo Cat's threads are waiting")
     ap.add_argument("--log", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.stacks:
+        return request_stacks()
 
     if not xlib or not xext:
         log("libX11/libXext not found - mouse fix disabled")

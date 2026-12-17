@@ -4,7 +4,7 @@
 # container (podman or docker).
 set -e
 DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-CC_ARGS=(-O2 -s -mwindows -o keybridge.exe keybridge.c -lws2_32)
+CC_ARGS=(-O2 -s -mwindows -o keybridge.exe keybridge.c -lws2_32 -ldbghelp -lpsapi)
 
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     echo "Building with your local MinGW compiler..."
