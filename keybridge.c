@@ -122,6 +122,16 @@ static int g_relay_n;
 static volatile LONG g_relay_on = 0;
 static volatile LONG g_real_moves_min = 0;      /* real mouse moves Wine got */
 static volatile LONG g_relayed_clicks_min = 0, g_relayed_moves_min = 0;
+
+/* Raw input monitor. Unity's input system reads raw input, which Proton makes
+ * in a separate desktop process from X11's raw events - not from the window
+ * messages the hooks see. keybridge registers for raw input in the
+ * background (RIDEV_INPUTSINK) and counts what arrives, so the log shows
+ * whether real raw movement still reaches Bongo Cat when its pointer
+ * freezes. Its own injected events carry its marker and are left out. */
+static volatile LONG g_raw_rel_moves_min = 0, g_raw_abs_moves_min = 0;
+static volatile LONG g_raw_clicks_min = 0, g_raw_keys_min = 0;
+static volatile LONG g_raw_abs_x = -1, g_raw_abs_y = -1;  /* last absolute raw move, 0..65535 */
 static volatile LONG g_blocked_clicks_min = 0;  /* real clicks/moves a later hook blocked */
 static volatile LONG g_blocked_keys_min = 0;
 static volatile LONG g_block_seen = 0;
@@ -187,6 +197,62 @@ static void note_real_mouse(WPARAM wp, const MSLLHOOKSTRUCT *m)
         if (g_probe_n < MAX_PROBE_CLICKS) g_probe_pts[g_probe_n++] = m->pt;
         LeaveCriticalSection(&g_probe_lock);
     }
+}
+
+static LRESULT CALLBACK raw_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_INPUT) {
+        RAWINPUT raw;
+        UINT size = sizeof(raw);
+        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+            if (raw.header.dwType == RIM_TYPEMOUSE) {
+                const RAWMOUSE *m = &raw.data.mouse;
+                ULONG_PTR extra = m->ulExtraInformation;
+                if (extra != BRIDGE_MAGIC && extra != RELAY_MAGIC) {
+                    if (m->usFlags & MOUSE_MOVE_ABSOLUTE) {
+                        InterlockedIncrement(&g_raw_abs_moves_min);
+                        InterlockedExchange(&g_raw_abs_x, m->lLastX);
+                        InterlockedExchange(&g_raw_abs_y, m->lLastY);
+                    } else if (m->lLastX || m->lLastY) {
+                        InterlockedIncrement(&g_raw_rel_moves_min);
+                    }
+                    if (m->usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+                                            RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN |
+                                            RI_MOUSE_BUTTON_5_DOWN))
+                        InterlockedIncrement(&g_raw_clicks_min);
+                }
+            } else if (raw.header.dwType == RIM_TYPEKEYBOARD) {
+                const RAWKEYBOARD *k = &raw.data.keyboard;
+                if (k->ExtraInformation != BRIDGE_MAGIC && !(k->Flags & RI_KEY_BREAK))
+                    InterlockedIncrement(&g_raw_keys_min);
+            }
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void start_raw_monitor(HINSTANCE hinst)
+{
+    WNDCLASSW wc;
+    RAWINPUTDEVICE rid[2];
+    HWND w;
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = raw_proc;
+    wc.hInstance = hinst;
+    wc.lpszClassName = L"BongoBridgeRawMonitor";
+    if (!RegisterClassW(&wc)) return;
+    w = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hinst, NULL);
+    if (!w) {
+        logmsg("raw input monitor: no window (%lu)", GetLastError());
+        return;
+    }
+    rid[0].usUsagePage = 0x01; rid[0].usUsage = 0x02;      /* mouse */
+    rid[0].dwFlags = RIDEV_INPUTSINK; rid[0].hwndTarget = w;
+    rid[1].usUsagePage = 0x01; rid[1].usUsage = 0x06;      /* keyboard */
+    rid[1].dwFlags = RIDEV_INPUTSINK; rid[1].hwndTarget = w;
+    if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE)))
+        logmsg("raw input monitor: can't register (%lu)", GetLastError());
 }
 
 static LRESULT CALLBACK mouse_hook(int code, WPARAM wp, LPARAM lp)
@@ -1058,6 +1124,21 @@ static DWORD WINAPI worker_thread(LPVOID unused)
                            clicks, keys, moves);
                 if (rclicks || rmoves)
                     logmsg("mouse relay re-sent %ld clicks and %ld moves in the last minute", rclicks, rmoves);
+                {
+                    LONG rrel = InterlockedExchange(&g_raw_rel_moves_min, 0);
+                    LONG rabs = InterlockedExchange(&g_raw_abs_moves_min, 0);
+                    LONG rcl = InterlockedExchange(&g_raw_clicks_min, 0);
+                    LONG rky = InterlockedExchange(&g_raw_keys_min, 0);
+                    if (rrel || rabs || rcl || rky || clicks || moves) {
+                        if (rabs)
+                            logmsg("raw input (what Unity reads): %ld moves (%ld absolute, last at %ld,%ld of"
+                                   " 65535), %ld clicks, %ld key presses in the last minute", rrel + rabs, rabs,
+                                   (long)g_raw_abs_x, (long)g_raw_abs_y, rcl, rky);
+                        else
+                            logmsg("raw input (what Unity reads): %ld moves, %ld clicks, %ld key presses"
+                                   " in the last minute", rrel, rcl, rky);
+                    }
+                }
                 if (bclicks || bkeys)
                     logmsg("another input hook (Bongo Cat's own, most likely) tried to block %ld of your"
                            " clicks and %ld key presses in the last minute - let them through anyway",
@@ -1198,6 +1279,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
     if (!(g_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, hinst, 0)))
         logmsg("mouse hook failed (%lu)", GetLastError());
     SetTimer(NULL, 0, REHOOK_MS, NULL);       /* keeps our hooks first, see REHOOK_MS */
+    start_raw_monitor(hinst);
 
     if (!CreateThread(NULL, 0, worker_thread, NULL, 0, NULL)) {
         logmsg("could not start worker thread");
