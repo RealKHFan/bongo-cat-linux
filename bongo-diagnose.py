@@ -24,6 +24,8 @@ USER = os.environ.get("USER") or os.path.basename(HOME)
 BRIDGE = os.path.join(HOME, ".local", "share", "bongo-bridge")
 
 KNOWN_BRIDGE_BUILDS = {
+    "c4e08e0a27415f9b3ab9818bdb7b98ee2234591356381fdfbf47e798a0ca041d":
+        "Dec 2026 (releases Wine's cursor hold, reports the cursor cage, no mouse relay)",
     "1bebd5b7f656118f8d1e3c85566648f2f2ed23673fa5429dbd3324920fe67e66":
         "Dec 2026 (raw input monitor, mouse relay, hook kept first)",
     "9614e3fce442a35fd01feb030f3dfc5b342ae86f53b8afae1f7df04b81df9a6f":
@@ -488,6 +490,12 @@ def x11_input():
         if 1 in g.values() or 4 in g.values():
             say("  -> another X11 program has claimed input: Bongo Cat (and every X11 app) gets")
             say("     none of it until that program lets go or closes")
+        cage = mc.read_cage_id()
+        say("  Wine's cursor cage window in Bongo Cat's prefix: %s" % ("0x%x" % cage if cage else "not known yet"))
+        for w, wx, wy, ww, wh in x.cages(cage):
+            say("  -> the cage is up at %d,%d %dx%d: Wine holds the cursor there and takes all mouse"
+                % (wx, wy, ww, wh))
+            say("     input for one thread (mousecatcher takes it down while Bongo Cat runs)")
         for line in mc.click_report(x):
             say("  " + line)
         rows = []

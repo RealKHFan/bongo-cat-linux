@@ -58,8 +58,6 @@
 
 #define DEFAULT_PORT      47811
 #define BRIDGE_MAGIC      ((ULONG_PTR)0x0B0C0CA7u)  /* tags our own injected events */
-#define RELAY_MAGIC       ((ULONG_PTR)0x0B0C0CA8u)  /* tags real mouse input we re-send */
-#define RELAY_MAX          512
 #define KEY_GRACE_MS      1500   /* pause keys after real typing into Wine */
 #define MOUSE_GRACE_MS     400   /* pause clicks after a real click in Wine */
 #define MOUSE_ARM_MS        60   /* let a real click land before replaying ours */
@@ -108,20 +106,7 @@ static volatile LONG g_real_fkey = 0;        /* last F1-F12 Wine got, 0 = none *
 #define REHOOK_MS         3000
 static HHOOK g_kb_hook, g_mouse_hook;
 
-/* Mouse relay. In the broken state Bongo Cat still gets your clicks, but at
- * one frozen spot: Unity's idea of where the mouse is stopped moving, while
- * the clicks Wine passes on carry the right positions. Input injected inside
- * Wine (how the taps arrive) still works there. With the relay on, the hook
- * holds back each real mouse event and the worker sends the same event
- * again through injection - a click with a move to its spot first. Switched
- * on and off by creating "relay-on" / "relay-off" next to keybridge.exe. */
-typedef struct { WPARAM wp; POINT pt; DWORD data; } RelayEvent;
-static CRITICAL_SECTION g_relay_lock;
-static RelayEvent g_relay_q[RELAY_MAX];
-static int g_relay_n;
-static volatile LONG g_relay_on = 0;
 static volatile LONG g_real_moves_min = 0;      /* real mouse moves Wine got */
-static volatile LONG g_relayed_clicks_min = 0, g_relayed_moves_min = 0;
 
 /* Raw input monitor. Unity's input system reads raw input, which Proton makes
  * in a separate desktop process from X11's raw events - not from the window
@@ -208,7 +193,7 @@ static LRESULT CALLBACK raw_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (raw.header.dwType == RIM_TYPEMOUSE) {
                 const RAWMOUSE *m = &raw.data.mouse;
                 ULONG_PTR extra = m->ulExtraInformation;
-                if (extra != BRIDGE_MAGIC && extra != RELAY_MAGIC) {
+                if (extra != BRIDGE_MAGIC) {
                     if (m->usFlags & MOUSE_MOVE_ABSOLUTE) {
                         InterlockedIncrement(&g_raw_abs_moves_min);
                         InterlockedExchange(&g_raw_abs_x, m->lLastX);
@@ -263,21 +248,6 @@ static LRESULT CALLBACK mouse_hook(int code, WPARAM wp, LPARAM lp)
             BOOL down = wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
                         wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN;
             if (wp == WM_MOUSEMOVE) InterlockedIncrement(&g_real_moves_min);
-            if (g_relay_on) {
-                BOOL queued = FALSE;
-                if (wp != WM_MOUSEMOVE && wp != WM_MOUSEWHEEL && wp != WM_MOUSEHWHEEL)
-                    note_real_mouse(wp, m);
-                EnterCriticalSection(&g_relay_lock);
-                if (g_relay_n < RELAY_MAX) {
-                    g_relay_q[g_relay_n].wp = wp;
-                    g_relay_q[g_relay_n].pt = m->pt;
-                    g_relay_q[g_relay_n].data = m->mouseData;
-                    g_relay_n++;
-                    queued = TRUE;
-                }
-                LeaveCriticalSection(&g_relay_lock);
-                if (queued) return 1;        /* held back; the worker sends it again */
-            }
             if (CallNextHookEx(NULL, code, wp, lp) != 0) {   /* a hook behind us said block */
                 if (down) InterlockedIncrement(&g_blocked_clicks_min);
                 InterlockedExchange(&g_block_seen, 1);
@@ -812,78 +782,118 @@ static void dump_stacks(DWORD pid, DWORD window_tid)
     logmsg("stack snapshot done (%d other threads)", count);
 }
 
-/* screen point -> SendInput's 0..65535 over the whole virtual screen */
-static void to_absolute(POINT pt, LONG *dx, LONG *dy)
+/* ---- Stuck cursor cage ---------------------------------------------------------
+ * Wine can hold the cursor inside an area (ClipCursor, or its own fullscreen
+ * clip). It then shows an invisible window over that area (its "clip window",
+ * a cage) and grabs the mouse on it, so X hands every mouse event to that
+ * window instead of Bongo Cat's. The thread that grabbed has to take those
+ * events and pass them on, and the Wine server also pulls every cursor
+ * position into the held area.
+ *
+ * When Sunshine changes the monitors (a stream starting or a game closing),
+ * that state can go stale: the cage stays up while the cat is focused, and
+ * Bongo Cat gets no real mouse input at all, while injected input (the taps)
+ * still works. Bongo Cat never needs the cursor held, so keybridge:
+ *   - writes the cage window's X11 id to "clip-window" next to keybridge.exe,
+ *     so mousecatcher.py can take the cage down on the Linux side;
+ *   - logs Wine's monitor layout whenever it changes;
+ *   - releases any hold smaller than the whole screen that lasts 2 seconds.
+ */
+#define CAGE_FILE  L"clip-window"
+static WCHAR g_cage_path[MAX_PATH];
+
+static void note_cage_window(void)
 {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (vw < 2) vw = 2;
-    if (vh < 2) vh = 2;
-    *dx = (LONG)(((LONGLONG)(pt.x - vx) * 65535 + (vw - 1) / 2) / (vw - 1));
-    *dy = (LONG)(((LONGLONG)(pt.y - vy) * 65535 + (vh - 1) / 2) / (vh - 1));
+    static ULONG_PTR written;
+    ULONG_PTR id = (ULONG_PTR)GetPropW(GetDesktopWindow(), L"__wine_x11_clip_window");
+    char buf[32];
+    HANDLE f;
+    DWORD n;
+
+    if (!id || id == written || !g_cage_path[0]) return;
+    f = CreateFileW(g_cage_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    n = (DWORD)snprintf(buf, sizeof(buf), "0x%lx\n", (unsigned long)id);
+    if (WriteFile(f, buf, n, &n, NULL)) {
+        written = id;
+        logmsg("Wine's cursor cage window (X11): 0x%lx", (unsigned long)id);
+    }
+    CloseHandle(f);
 }
 
-static void relay_flush(void)
+typedef struct { char text[512]; int len; } MonitorList;
+
+static BOOL CALLBACK add_monitor(HMONITOR mon, HDC dc, LPRECT r, LPARAM lp)
 {
-    RelayEvent q[RELAY_MAX];
-    INPUT in[2];
-    int n, i;
-
-    EnterCriticalSection(&g_relay_lock);
-    n = g_relay_n;
-    for (i = 0; i < n; i++) q[i] = g_relay_q[i];
-    g_relay_n = 0;
-    LeaveCriticalSection(&g_relay_lock);
-
-    for (i = 0; i < n; i++) {
-        DWORD flags = 0, data = 0;
-        int count = 1;
-        ZeroMemory(in, sizeof(in));
-        switch (q[i].wp) {
-        case WM_LBUTTONDOWN: flags = MOUSEEVENTF_LEFTDOWN; break;
-        case WM_LBUTTONUP:   flags = MOUSEEVENTF_LEFTUP; break;
-        case WM_RBUTTONDOWN: flags = MOUSEEVENTF_RIGHTDOWN; break;
-        case WM_RBUTTONUP:   flags = MOUSEEVENTF_RIGHTUP; break;
-        case WM_MBUTTONDOWN: flags = MOUSEEVENTF_MIDDLEDOWN; break;
-        case WM_MBUTTONUP:   flags = MOUSEEVENTF_MIDDLEUP; break;
-        case WM_XBUTTONDOWN: flags = MOUSEEVENTF_XDOWN; data = HIWORD(q[i].data); break;
-        case WM_XBUTTONUP:   flags = MOUSEEVENTF_XUP; data = HIWORD(q[i].data); break;
-        case WM_MOUSEWHEEL:  flags = MOUSEEVENTF_WHEEL; data = (DWORD)(LONG)(SHORT)HIWORD(q[i].data); break;
-        case WM_MOUSEHWHEEL: flags = MOUSEEVENTF_HWHEEL; data = (DWORD)(LONG)(SHORT)HIWORD(q[i].data); break;
-        default: break;                       /* WM_MOUSEMOVE: just the move below */
-        }
-        /* first a move to the spot (what Bongo Cat stopped getting), then the button */
-        in[0].type = INPUT_MOUSE;
-        to_absolute(q[i].pt, &in[0].mi.dx, &in[0].mi.dy);
-        in[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        in[0].mi.dwExtraInfo = RELAY_MAGIC;
-        if (flags) {
-            in[1] = in[0];
-            in[1].mi.dwFlags = flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            in[1].mi.mouseData = data;
-            count = 2;
-        }
-        SendInput(count, in, sizeof(INPUT));
-        if (q[i].wp == WM_MOUSEMOVE) InterlockedIncrement(&g_relayed_moves_min);
-        else if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_XDOWN))
-            InterlockedIncrement(&g_relayed_clicks_min);
+    MonitorList *ml = (MonitorList *)lp;
+    MONITORINFO mi;
+    int room = (int)sizeof(ml->text) - ml->len;
+    (void)dc;
+    mi.cbSize = sizeof(mi);
+    mi.dwFlags = 0;
+    GetMonitorInfoW(mon, &mi);
+    if (room > 1) {
+        int n = snprintf(ml->text + ml->len, (size_t)room, "%s%ldx%ld at %ld,%ld%s",
+                         ml->len ? ", " : "", r->right - r->left, r->bottom - r->top,
+                         r->left, r->top, (mi.dwFlags & MONITORINFOF_PRIMARY) ? " (main)" : "");
+        ml->len += n < room ? n : room - 1;
     }
+    return TRUE;
 }
 
-static WCHAR g_relay_on_path[MAX_PATH], g_relay_off_path[MAX_PATH];
-
-static void check_relay_triggers(void)
+static void check_clip(void)
 {
-    if (g_relay_on_path[0] && GetFileAttributesW(g_relay_on_path) != INVALID_FILE_ATTRIBUTES) {
-        DeleteFileW(g_relay_on_path);
-        InterlockedExchange(&g_relay_on, 1);
-        logmsg("mouse relay ON: real mouse input is re-sent to Bongo Cat through injection");
+    static char last_monitors[512];
+    static BOOL was_clipped;
+    static RECT last;
+    static int releases;
+    MonitorList ml;
+    RECT clip, virt;
+    BOOL clipped;
+
+    note_cage_window();
+
+    ml.text[0] = 0;
+    ml.len = 0;
+    EnumDisplayMonitors(NULL, NULL, add_monitor, (LPARAM)&ml);
+    if (strcmp(ml.text, last_monitors)) {
+        logmsg("Wine's monitors: %s", ml.text[0] ? ml.text : "none");
+        strcpy(last_monitors, ml.text);
     }
-    if (g_relay_off_path[0] && GetFileAttributesW(g_relay_off_path) != INVALID_FILE_ATTRIBUTES) {
-        DeleteFileW(g_relay_off_path);
-        InterlockedExchange(&g_relay_on, 0);
-        logmsg("mouse relay OFF");
+
+    virt.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    virt.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    virt.right = virt.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    virt.bottom = virt.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (!GetClipCursor(&clip)) return;
+    clipped = clip.left > virt.left || clip.top > virt.top ||
+              clip.right < virt.right || clip.bottom < virt.bottom;
+
+    if (clipped && was_clipped && EqualRect(&clip, &last)) {
+        /* the same hold 2 s later: let go. A hold of the whole screen first, so
+         * the thread holding the cursor is told to let go even if Wine thinks
+         * nothing is held, then none at all. */
+        ClipCursor(&virt);
+        ClipCursor(NULL);
+        GetClipCursor(&clip);
+        if (++releases <= 5 || releases % 100 == 0)
+            logmsg("released the cursor hold (%d so far): Wine now allows %ld,%ld-%ld,%ld", releases,
+                   clip.left, clip.top, clip.right, clip.bottom);
+        clipped = clip.left > virt.left || clip.top > virt.top ||
+                  clip.right < virt.right || clip.bottom < virt.bottom;
+        if (clipped && releases <= 5)
+            logmsg("  Wine's server still keeps the cursor out of part of the screen");
+    } else if (clipped && (!was_clipped || !EqualRect(&clip, &last))) {
+        if (releases <= 5)
+            logmsg("Wine holds the cursor inside %ld,%ld-%ld,%ld (whole screen: %ld,%ld-%ld,%ld)",
+                   clip.left, clip.top, clip.right, clip.bottom,
+                   virt.left, virt.top, virt.right, virt.bottom);
+    } else if (!clipped && was_clipped && releases <= 5) {
+        logmsg("cursor hold gone");
     }
+    was_clipped = clipped;
+    last = clip;
 }
 
 static void probe_tick(DWORD now, BOOL every_2s)
@@ -906,7 +916,7 @@ static void probe_tick(DWORD now, BOOL every_2s)
     g_probe_n = 0;
     LeaveCriticalSection(&g_probe_lock);
 
-    if (every_2s) check_relay_triggers();
+    if (every_2s) check_clip();
     if (now - minute_start >= 60000) { minute_start = now; logged = 0; }
     if (InterlockedExchange(&g_block_seen, 0) && !block_logged) {
         block_logged = TRUE;
@@ -1117,13 +1127,9 @@ static DWORD WINAPI worker_thread(LPVOID unused)
                 LONG bclicks = InterlockedExchange(&g_blocked_clicks_min, 0);
                 LONG bkeys = InterlockedExchange(&g_blocked_keys_min, 0);
                 LONG moves = InterlockedExchange(&g_real_moves_min, 0);
-                LONG rclicks = InterlockedExchange(&g_relayed_clicks_min, 0);
-                LONG rmoves = InterlockedExchange(&g_relayed_moves_min, 0);
                 if (clicks || keys || moves)
                     logmsg("Wine got %ld clicks, %ld key presses and %ld mouse moves from you in the last minute",
                            clicks, keys, moves);
-                if (rclicks || rmoves)
-                    logmsg("mouse relay re-sent %ld clicks and %ld moves in the last minute", rclicks, rmoves);
                 {
                     LONG rrel = InterlockedExchange(&g_raw_rel_moves_min, 0);
                     LONG rabs = InterlockedExchange(&g_raw_abs_moves_min, 0);
@@ -1161,7 +1167,6 @@ static DWORD WINAPI worker_thread(LPVOID unused)
         LeaveCriticalSection(&g_lock);
 
         /* outside the lock: only the worker touches g_cats, and taps keep flowing */
-        if (g_relay_on || g_relay_n) relay_flush();
         if (now - last_probe >= PROBE_MS) {
             BOOL every_2s = now - last_probe_2s >= 2000;
             last_probe = now;
@@ -1242,22 +1247,15 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
     open_log();
     InitializeCriticalSection(&g_lock);
     InitializeCriticalSection(&g_probe_lock);
-    InitializeCriticalSection(&g_relay_lock);
     {
         WCHAR *slash;
         if (GetModuleFileNameW(NULL, g_trigger_path, MAX_PATH - 16) &&
             (slash = wcsrchr(g_trigger_path, L'\\')) != NULL) {
+            wcscpy(g_cage_path, g_trigger_path);
+            wcscpy(wcsrchr(g_cage_path, L'\\') + 1, CAGE_FILE);
             wcscpy(slash + 1, STACK_TRIGGER);
-            wcscpy(g_relay_on_path, g_trigger_path);
-            wcscpy(g_relay_off_path, g_trigger_path);
-            wcscpy(wcsrchr(g_relay_on_path, L'\\') + 1, L"relay-on");
-            wcscpy(wcsrchr(g_relay_off_path, L'\\') + 1, L"relay-off");
         } else
             g_trigger_path[0] = 0;
-        if (getenv("BONGO_MOUSE_RELAY") && getenv("BONGO_MOUSE_RELAY")[0] == '1') {
-            g_relay_on = 1;
-            logmsg("mouse relay ON from the start (BONGO_MOUSE_RELAY=1)");
-        }
     }
     g_self_pid = GetCurrentProcessId();
 
