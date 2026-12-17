@@ -24,6 +24,8 @@ USER = os.environ.get("USER") or os.path.basename(HOME)
 BRIDGE = os.path.join(HOME, ".local", "share", "bongo-bridge")
 
 KNOWN_BRIDGE_BUILDS = {
+    "1bebd5b7f656118f8d1e3c85566648f2f2ed23673fa5429dbd3324920fe67e66":
+        "Dec 2026 (raw input monitor, mouse relay, hook kept first)",
     "9614e3fce442a35fd01feb030f3dfc5b342ae86f53b8afae1f7df04b81df9a6f":
         "Dec 2026 (mouse relay, counts mouse moves, hook kept first)",
     "286447706a97b7863f15cad2f83136c2dd8aeeb4c005c2e495e40344f6c96e05":
