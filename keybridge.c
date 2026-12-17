@@ -482,6 +482,87 @@ static BOOL CALLBACK above_cat(HWND w, LPARAM lp)
     return TRUE;
 }
 
+/* Windows that stopped answering. In the broken state Bongo Cat's window part
+ * still answers sent messages and pings but never reads clicks or keys - what
+ * a thread does while it waits for another window to answer a message it
+ * sent. Wine calls a window hung when messages wait for it and its thread
+ * hasn't looked for more than 5 seconds; the one Bongo Cat waits on should
+ * show up here. */
+static void exe_name(DWORD pid, char *out, size_t n)
+{
+    HANDLE snap;
+    PROCESSENTRY32W pe;
+
+    snprintf(out, n, "program %lu", (unsigned long)pid);
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid) {
+                if (!WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, out, (int)n, NULL, NULL))
+                    snprintf(out, n, "program %lu", (unsigned long)pid);
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+typedef struct {
+    DWORD tids[16];
+    int count;
+    size_t len;
+    char buf[700];
+} HungScan;
+
+static void note_if_hung(HWND w, HungScan *h)
+{
+    char cls[64], exe[64];
+    DWORD pid = 0, tid;
+    int i, k;
+
+    if (!IsHungAppWindow(w)) return;
+    tid = GetWindowThreadProcessId(w, &pid);
+    if (!tid) return;
+    for (i = 0; i < h->count; i++)
+        if (h->tids[i] == tid) return;                /* one entry per thread */
+    if (h->count >= 16 || h->len >= sizeof(h->buf) - 1) return;
+    h->tids[h->count++] = tid;
+    cls[0] = 0;
+    GetClassNameA(w, cls, sizeof(cls));
+    exe_name(pid, exe, sizeof(exe));
+    k = snprintf(h->buf + h->len, sizeof(h->buf) - h->len, "%s%s (thread %lu, %swindow '%s')",
+                 h->count > 1 ? "; " : "", exe, (unsigned long)tid,
+                 is_cat(w) ? "the cat's " : "", cls);
+    if (k > 0) h->len += (size_t)k;
+    if (h->len >= sizeof(h->buf)) h->len = sizeof(h->buf) - 1;
+}
+
+static BOOL CALLBACK hung_window(HWND w, LPARAM lp)
+{
+    note_if_hung(w, (HungScan *)lp);
+    return TRUE;
+}
+
+static void scan_hung(void)
+{
+    static char last[700] = "none";
+    HungScan h;
+    HWND w = NULL;
+    int guard = 0;
+
+    ZeroMemory(&h, sizeof(h));
+    EnumWindows(hung_window, (LPARAM)&h);                       /* normal windows */
+    while ((w = FindWindowExW(HWND_MESSAGE, w, NULL, NULL)) != NULL && ++guard < 512)
+        note_if_hung(w, &h);                                     /* message-only windows */
+    if (h.count == 0) snprintf(h.buf, sizeof(h.buf), "none");
+    if (strcmp(h.buf, last) != 0) {
+        strcpy(last, h.buf);
+        logmsg("Wine windows not answering (hung): %s", h.buf);
+    }
+}
+
 static void probe_tick(DWORD now, BOOL every_2s)
 {
     static char last_state[400], last_above[640];
@@ -541,6 +622,8 @@ static void probe_tick(DWORD now, BOOL every_2s)
                (GetWindowRect(cat, &r) && PtInRect(&r, pts[i])) ? " (on the cat's window)" : "",
                where);
     }
+
+    if (every_2s) scan_hung();
 
     if (every_2s) {
         AboveScan a;
