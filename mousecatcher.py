@@ -175,7 +175,6 @@ def _setup_prototypes():
     x.XStoreName.argtypes = [Display_p, Window, ctypes.c_char_p]
     x.XMapRaised.argtypes = [Display_p, Window]
     x.XUnmapWindow.argtypes = [Display_p, Window]
-    x.XFetchName.argtypes = [Display_p, Window, ctypes.POINTER(ctypes.c_void_p)]
     x.XDestroyWindow.argtypes = [Display_p, Window]
     x.XMoveResizeWindow.argtypes = [Display_p, Window, ctypes.c_int, ctypes.c_int,
                                     ctypes.c_uint, ctypes.c_uint]
@@ -417,40 +416,6 @@ class X:
         pid = self.window_pid(win)
         return "%s%s" % (cls or "unnamed window 0x%x" % win, " (pid %d)" % pid if pid else "")
 
-    def window_name(self, win):
-        name = ctypes.c_void_p()
-        if xlib.XFetchName(self.dpy, win, ctypes.byref(name)) and name.value:
-            text = ctypes.string_at(name.value).decode("utf-8", "replace")
-            xlib.XFree(name)
-            return text
-        return ""
-
-    def cages(self, known=0):
-        """Wine's cursor cages that are up, as (id, x, y, w, h). `known` is the id
-        keybridge wrote for Bongo Cat's prefix; without it, any unnamed invisible
-        input-only window counts (Wine gives its cage no name)."""
-        if known:
-            a = self.attrs(known)
-            if a and a.map_state == IsViewable:
-                return [(known, a.x, a.y, a.width, a.height)]
-            return []
-        return [c for c in self.input_only_windows()
-                if not self.window_name(c[0]) and not self.wm_class(c[0])]
-
-    def take_down(self, win):
-        xlib.XUnmapWindow(self.dpy, win)
-        xlib.XSync(self.dpy, 0)
-
-    def input_only_windows(self):
-        """Mapped invisible input-only top-level windows, (id, x, y, w, h). Wine maps
-        one over the area it holds the cursor in while it grabs the mouse."""
-        found = []
-        for w in self.children(self.root):
-            a = self.attrs(w)
-            if a and a.map_state == IsViewable and a.class_ == InputOnly and a.override_redirect:
-                found.append((w, a.x, a.y, a.width, a.height))
-        return found
-
     def window_pid(self, win):
         """_NET_WM_PID of a window, or 0."""
         typ, fmt = Atom(), ctypes.c_int()
@@ -648,48 +613,6 @@ def poke_cat(x, wm_class="steam_app_" + APPID, log_path=None, out=print):
         time.sleep(1.0)
 
 
-CAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clip-window")
-
-
-def read_cage_id():
-    """The X11 id of Wine's cursor cage window in Bongo Cat's prefix, as keybridge
-    wrote it, or 0 (older keybridge, or Bongo Cat not running)."""
-    try:
-        with open(CAGE_FILE) as f:
-            return int(f.read().strip(), 16)
-    except (OSError, ValueError):
-        return 0
-
-
-def unclip(x, seconds, out=print):
-    """Watch for Wine's cursor cage for a while and take it down each time it is up.
-    Wine puts the cage up while it holds the cursor for a focused window; X then
-    gives that window's thread every mouse event, and when that goes wrong
-    Bongo Cat gets none at all."""
-    known = read_cage_id()
-    out("for the next %d s: click Bongo Cat, then try a headpat, the menu and F3" % seconds)
-    if not known:
-        out("(keybridge didn't say which window is Wine's cage - watching any unnamed one)")
-    freed, deadline = 0, time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        for w, wx, wy, ww, wh in x.cages(known):
-            before = x.grab_test()["mouse"]
-            x.take_down(w)
-            after = x.grab_test()["mouse"]
-            freed += 1
-            if freed <= 10:
-                out("Wine's cursor cage was up: window 0x%x at %d,%d %dx%d, mouse %s"
-                    % (w, wx, wy, ww, wh, GRAB_RESULTS.get(before, before)))
-                out("  took it down -> mouse %s" % GRAB_RESULTS.get(after, after))
-        time.sleep(0.2)
-    if freed:
-        out("took the cage down %d times. Did the cat react to the mouse after that?" % freed)
-    else:
-        g = x.grab_test()["mouse"]
-        out("Wine's cursor cage never went up (mouse now %s)" % GRAB_RESULTS.get(g, g))
-    return 0
-
-
 def request_stacks(out=print, timeout=20.0):
     """Ask keybridge.exe for a snapshot of where Bongo Cat's threads are waiting
     and print it. keybridge looks for the trigger file every 2 seconds."""
@@ -847,9 +770,6 @@ def main():
                     help="watch what X sees of the mouse for a while (default 20 s)")
     ap.add_argument("--poke", action="store_true",
                     help="ping Bongo Cat's window and send it fake clicks, to see whether it reads them")
-    ap.add_argument("--unclip", type=int, nargs="?", const=30, metavar="SECONDS",
-                    help="for a while (default 30 s), take down Wine's cursor cage whenever "
-                         "it goes up over Bongo Cat, and report it")
     ap.add_argument("--stacks", action="store_true",
                     help="ask keybridge for a snapshot of where Bongo Cat's threads are waiting")
     ap.add_argument("--log", help=argparse.SUPPRESS)
@@ -873,11 +793,6 @@ def main():
         xlib.XCloseDisplay(x.dpy)
         return 0
 
-    if args.unclip:
-        unclip(x, args.unclip)
-        xlib.XCloseDisplay(x.dpy)
-        return 0
-
     if args.watch:
         watch_pointer(x, args.watch, args.wm_class)
         xlib.XCloseDisplay(x.dpy)
@@ -895,13 +810,6 @@ def main():
             print("%-9s %s" % (what + ":", GRAB_RESULTS.get(g[what], "code %d" % g[what])))
         if 1 in g.values() or 4 in g.values():
             print("-> another X11 program has claimed input; Bongo Cat gets none until it lets go")
-        known = read_cage_id()
-        cages = x.cages(known)
-        for w, wx, wy, ww, wh in cages:
-            print("Wine's cursor cage is up: window 0x%x at %d,%d %dx%d%s"
-                  % (w, wx, wy, ww, wh, "" if known else " (an unnamed invisible window)"))
-        if not cages:
-            print("Wine's cursor cage: not up")
         xlib.XCloseDisplay(x.dpy)
         return 0
 
@@ -920,7 +828,6 @@ def main():
     last_list = 0.0
     last_report = {}
     ev = XEvent()
-    cage_id, last_cage_check, cages_taken = 0, 0.0, 0
 
     while running:
         now = time.monotonic()
@@ -935,18 +842,6 @@ def main():
                 for c in catchers.values():
                     if c.mapped:
                         c.touched(now)
-
-        # Wine's cursor cage: Bongo Cat never needs the cursor held, and a cage left
-        # up (after Sunshine changes the monitors) starves it of all mouse input
-        if not args.test and now - last_cage_check > 0.5:
-            last_cage_check = now
-            cage_id = read_cage_id()
-            for w, wx, wy, ww, wh in (x.cages(cage_id) if cage_id else []):
-                x.take_down(w)
-                cages_taken += 1
-                if cages_taken <= 5 or cages_taken % 100 == 0:
-                    log("took down Wine's cursor cage (%d so far): it held the cursor in %dx%d at %d,%d"
-                        % (cages_taken, ww, wh, wx, wy))
 
         # find Bongo Cat's windows every 2 s
         if now - last_list > 2.0:

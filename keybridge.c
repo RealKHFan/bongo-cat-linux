@@ -782,118 +782,53 @@ static void dump_stacks(DWORD pid, DWORD window_tid)
     logmsg("stack snapshot done (%d other threads)", count);
 }
 
-/* ---- Stuck cursor cage ---------------------------------------------------------
- * Wine can hold the cursor inside an area (ClipCursor, or its own fullscreen
- * clip). It then shows an invisible window over that area (its "clip window",
- * a cage) and grabs the mouse on it, so X hands every mouse event to that
- * window instead of Bongo Cat's. The thread that grabbed has to take those
- * events and pass them on, and the Wine server also pulls every cursor
- * position into the held area.
+/* ---- Stuck Steam overlay flag ----------------------------------------------
+ * Proton's Steam bridge (lsteamclient) sets the named event below when Steam
+ * reports its overlay opened over the game, and clears it when Steam reports
+ * the overlay closed. While it is set, Proton's X11 driver throws away every
+ * real key, click and mouse move for all programs in the prefix, so they
+ * don't reach the game under the overlay. Input injected inside Wine (how
+ * the taps arrive) and window-manager messages still get through.
  *
- * When Sunshine changes the monitors (a stream starting or a game closing),
- * that state can go stale: the cage stays up while the cat is focused, and
- * Bongo Cat gets no real mouse input at all, while injected input (the taps)
- * still works. Bongo Cat never needs the cursor held, so keybridge:
- *   - writes the cage window's X11 id to "clip-window" next to keybridge.exe,
- *     so mousecatcher.py can take the cage down on the Linux side;
- *   - logs Wine's monitor layout whenever it changes;
- *   - releases any hold smaller than the whole screen that lasts 2 seconds.
+ * After a Sunshine/Moonlight stream with another game, Steam can report the
+ * overlay as opened for Bongo Cat but never as closed. The flag then stays
+ * on and Bongo Cat ignores your mouse and keyboard (no headpats, no menu,
+ * no F3) until it restarts. A desktop pet doesn't need its input held back
+ * for the overlay, so keybridge switches the flag off once it has been on for
+ * OVERLAY_GRACE_MS. If you open the overlay over Bongo Cat yourself, the cat
+ * also gets your input after that time, which does no harm.
  */
-#define CAGE_FILE  L"clip-window"
-static WCHAR g_cage_path[MAX_PATH];
+#define OVERLAY_EVENT     L"__wine_steamclient_GameOverlayActivated"
+#define OVERLAY_GRACE_MS  5000
 
-static void note_cage_window(void)
+static void check_overlay_flag(DWORD now)
 {
-    static ULONG_PTR written;
-    ULONG_PTR id = (ULONG_PTR)GetPropW(GetDesktopWindow(), L"__wine_x11_clip_window");
-    char buf[32];
-    HANDLE f;
-    DWORD n;
+    static HANDLE ev;
+    static DWORD on_since;
+    static int seen, cleared;
 
-    if (!id || id == written || !g_cage_path[0]) return;
-    f = CreateFileW(g_cage_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    n = (DWORD)snprintf(buf, sizeof(buf), "0x%lx\n", (unsigned long)id);
-    if (WriteFile(f, buf, n, &n, NULL)) {
-        written = id;
-        logmsg("Wine's cursor cage window (X11): 0x%lx", (unsigned long)id);
+    if (!ev && !(ev = CreateEventW(NULL, TRUE, FALSE, OVERLAY_EVENT))) return;  /* opens Proton's */
+    if (WaitForSingleObject(ev, 0) != WAIT_OBJECT_0) {
+        if (on_since && seen <= 10)
+            logmsg("Steam reported its overlay closed: Wine passes your input to Bongo Cat again");
+        on_since = 0;
+        return;
     }
-    CloseHandle(f);
-}
-
-typedef struct { char text[512]; int len; } MonitorList;
-
-static BOOL CALLBACK add_monitor(HMONITOR mon, HDC dc, LPRECT r, LPARAM lp)
-{
-    MonitorList *ml = (MonitorList *)lp;
-    MONITORINFO mi;
-    int room = (int)sizeof(ml->text) - ml->len;
-    (void)dc;
-    mi.cbSize = sizeof(mi);
-    mi.dwFlags = 0;
-    GetMonitorInfoW(mon, &mi);
-    if (room > 1) {
-        int n = snprintf(ml->text + ml->len, (size_t)room, "%s%ldx%ld at %ld,%ld%s",
-                         ml->len ? ", " : "", r->right - r->left, r->bottom - r->top,
-                         r->left, r->top, (mi.dwFlags & MONITORINFOF_PRIMARY) ? " (main)" : "");
-        ml->len += n < room ? n : room - 1;
+    if (!on_since) {
+        on_since = now ? now : 1;
+        if (++seen <= 10)
+            logmsg("Steam reported its overlay open over Bongo Cat: Wine holds back your keys,"
+                   " clicks and mouse moves until it closes");
+        return;
     }
-    return TRUE;
-}
-
-static void check_clip(void)
-{
-    static char last_monitors[512];
-    static BOOL was_clipped;
-    static RECT last;
-    static int releases;
-    MonitorList ml;
-    RECT clip, virt;
-    BOOL clipped;
-
-    note_cage_window();
-
-    ml.text[0] = 0;
-    ml.len = 0;
-    EnumDisplayMonitors(NULL, NULL, add_monitor, (LPARAM)&ml);
-    if (strcmp(ml.text, last_monitors)) {
-        logmsg("Wine's monitors: %s", ml.text[0] ? ml.text : "none");
-        strcpy(last_monitors, ml.text);
-    }
-
-    virt.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    virt.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    virt.right = virt.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    virt.bottom = virt.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (!GetClipCursor(&clip)) return;
-    clipped = clip.left > virt.left || clip.top > virt.top ||
-              clip.right < virt.right || clip.bottom < virt.bottom;
-
-    if (clipped && was_clipped && EqualRect(&clip, &last)) {
-        /* the same hold 2 s later: let go. A hold of the whole screen first, so
-         * the thread holding the cursor is told to let go even if Wine thinks
-         * nothing is held, then none at all. */
-        ClipCursor(&virt);
-        ClipCursor(NULL);
-        GetClipCursor(&clip);
-        if (++releases <= 5 || releases % 100 == 0)
-            logmsg("released the cursor hold (%d so far): Wine now allows %ld,%ld-%ld,%ld", releases,
-                   clip.left, clip.top, clip.right, clip.bottom);
-        clipped = clip.left > virt.left || clip.top > virt.top ||
-                  clip.right < virt.right || clip.bottom < virt.bottom;
-        if (clipped && releases <= 5)
-            logmsg("  Wine's server still keeps the cursor out of part of the screen");
-    } else if (clipped && (!was_clipped || !EqualRect(&clip, &last))) {
-        if (releases <= 5)
-            logmsg("Wine holds the cursor inside %ld,%ld-%ld,%ld (whole screen: %ld,%ld-%ld,%ld)",
-                   clip.left, clip.top, clip.right, clip.bottom,
-                   virt.left, virt.top, virt.right, virt.bottom);
-    } else if (!clipped && was_clipped && releases <= 5) {
-        logmsg("cursor hold gone");
-    }
-    was_clipped = clipped;
-    last = clip;
+    if (now - on_since < OVERLAY_GRACE_MS) return;
+    ResetEvent(ev);
+    ++cleared;
+    if (cleared <= 10 || cleared % 100 == 0)
+        logmsg("Steam didn't report the overlay closed within %lu s, so keybridge switched Wine's overlay"
+               " input block off: Bongo Cat gets your keys and mouse again (%d so far)",
+               (now - on_since) / 1000, cleared);
+    on_since = 0;
 }
 
 static void probe_tick(DWORD now, BOOL every_2s)
@@ -916,7 +851,7 @@ static void probe_tick(DWORD now, BOOL every_2s)
     g_probe_n = 0;
     LeaveCriticalSection(&g_probe_lock);
 
-    if (every_2s) check_clip();
+    check_overlay_flag(now);
     if (now - minute_start >= 60000) { minute_start = now; logged = 0; }
     if (InterlockedExchange(&g_block_seen, 0) && !block_logged) {
         block_logged = TRUE;
@@ -1251,8 +1186,6 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmd, int show)
         WCHAR *slash;
         if (GetModuleFileNameW(NULL, g_trigger_path, MAX_PATH - 16) &&
             (slash = wcsrchr(g_trigger_path, L'\\')) != NULL) {
-            wcscpy(g_cage_path, g_trigger_path);
-            wcscpy(wcsrchr(g_cage_path, L'\\') + 1, CAGE_FILE);
             wcscpy(slash + 1, STACK_TRIGGER);
         } else
             g_trigger_path[0] = 0;
