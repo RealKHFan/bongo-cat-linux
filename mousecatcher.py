@@ -613,6 +613,34 @@ def poke_cat(x, wm_class="steam_app_" + APPID, log_path=None, out=print):
         time.sleep(1.0)
 
 
+def switch_relay(on, out=print, timeout=10.0):
+    """Turn keybridge's mouse relay on or off (keybridge checks every 2 seconds)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    log_path = os.path.join(here, "keybridge.log")
+    try:
+        start = os.path.getsize(log_path)
+    except OSError:
+        out("no keybridge.log - is Bongo Cat running with the bridge?")
+        return 1
+    trigger = os.path.join(here, "relay-on" if on else "relay-off")
+    open(trigger, "w").close()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        time.sleep(0.5)
+        with open(log_path, "r", errors="replace") as f:
+            f.seek(start)
+            lines = [l for l in f.read().splitlines() if "mouse relay O" in l]
+        if lines:
+            out(lines[-1])
+            return 0
+    try:
+        os.remove(trigger)
+    except OSError:
+        pass
+    out("keybridge didn't answer: this keybridge.exe may be older than the relay")
+    return 1
+
+
 def request_stacks(out=print, timeout=20.0):
     """Ask keybridge.exe for a snapshot of where Bongo Cat's threads are waiting
     and print it. keybridge looks for the trigger file every 2 seconds."""
@@ -770,6 +798,8 @@ def main():
                     help="watch what X sees of the mouse for a while (default 20 s)")
     ap.add_argument("--poke", action="store_true",
                     help="ping Bongo Cat's window and send it fake clicks, to see whether it reads them")
+    ap.add_argument("--relay", choices=("on", "off"),
+                    help="re-send real mouse input to Bongo Cat through keybridge (or stop)")
     ap.add_argument("--stacks", action="store_true",
                     help="ask keybridge for a snapshot of where Bongo Cat's threads are waiting")
     ap.add_argument("--log", help=argparse.SUPPRESS)
@@ -777,6 +807,8 @@ def main():
 
     if args.stacks:
         return request_stacks()
+    if args.relay:
+        return switch_relay(args.relay == "on")
 
     if not xlib or not xext:
         log("libX11/libXext not found - mouse fix disabled")
